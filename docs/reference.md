@@ -340,7 +340,9 @@ multiset → readable "missing in the export / extra in the export / different o
 elements match, the topology is compared (series / branch tree from `layout.tree`) → "the wiring differs", and then the
 **order** of the rungs and branches, top to bottom as drawn (D24: TIA runs a network's rungs in that order; an Upload
 writes no change of the order alone, so a reorder that is not in TIA must not pass) → "the order of the rungs / branches
-differs" — make such a change by hand or as a separate network. The other comparisons by content (the Upload's
+differs" — make such a change by hand or as a separate network. The Upload (one edit or a group, either way) refuses
+an edit whose only change is that order before any write (409, the same text as `upload_note` of the edit: "TIA import
+does not apply a pure rung reorder — propose the new order as a separate network"). The other comparisons by content (the Upload's
 "before" safeguard, compare snapshots) ignore the order. When the export is the same as "before", the note says so.
 
 A group check (`POST /api/groups/<id>/check-export`, MCP `run_check {group}`) parses each block export once and records

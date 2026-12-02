@@ -272,6 +272,33 @@ class TestUploadSafety(unittest.TestCase):
         self.assertIn('so Upload refuses it', d['warnings'][0])
         self.assertIn('RET', d['upload_note'])
 
+    # ---------- D24 ----------
+
+    def test_pure_rung_reorder_refused_before_any_write(self):
+        """An edit that only moves a rung (same graph) is written by neither way: refused (409) before the first Writer call,
+        alone and in a group, documents and SimaticML, told in the detail."""
+        self.start()
+        _, net = self.req('GET', '/api/network?project=%s&block=FB_Conveyor&nw=7' % PROJECT)
+        s, u = self.req('POST', '/api/edits', {'project': PROJECT, 'round': 'K16', 'block': 'FB_Conveyor', 'nw': 7, 'after': {
+            'elements': net['elements'], 'rungs': net['rungs'][3:] + net['rungs'][:3]}})
+        self.assertEqual(s, 201, u)
+        self.req('POST', '/api/edits/%s/state' % u['id'], {'state': 'Approved'})
+        self.assertEqual(self.req('GET', '/api/edits/' + u['id'])[1]['upload_note'], server.REORDER_ONLY)
+        self.assertNotIn('upload_note', self.req('GET', '/api/edits/' + self.proposal())[1])     # a real change is not
+        for upload in ('documents', 'xml'):
+            self.req('PUT', '/api/state/tia?project=' + PROJECT, dict(TIA, upload=upload))
+            for body in ({}, {'compile': False}):
+                s, r = self.req('POST', '/api/edits/%s/upload' % u['id'], body)
+                self.assertEqual(s, 409, r)
+                self.assertIn(server.REORDER_ONLY, r['error'])
+        s, g = self.req('POST', '/api/groups', {'edit_ids': [self.proposal(approve=False), u['id']]})
+        self.req('POST', '/api/groups/%s/state' % g['id'], {'state': 'Approved'})
+        s, r = self.req('POST', '/api/groups/%s/upload' % g['id'], {})
+        self.assertEqual(s, 409, r)
+        self.assertIn('refused before any write', r['error'])
+        self.assertIn('%s: %s' % (u['id'], server.REORDER_ONLY), r['error'])
+        self.assertEqual(self.calls(), [])
+
 
 if __name__ == '__main__':
     unittest.main()

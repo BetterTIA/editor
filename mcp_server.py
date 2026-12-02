@@ -192,7 +192,7 @@ def set_state(e, a, client=None):
         raise ToolError("Signed through set_state only after the person's approved change was written into TIA another way "
                         "(the Writer, because the editor's Upload could not): pass reason = what was written and how. An "
                         "Upload in the editor sets Signed by itself.")
-    body ={k: a[k] for k in ('state', 'by', 'reason', 'version') if a.get(k)}
+    body = {k: a[k] for k in ('state', 'by', 'reason', 'version') if a.get(k)}
     body.setdefault('by', (client or {}).get('name') or 'AI')
     r = e.req('POST', '/api/%s/%s/state' % (('edits', q(a['id'])) if a.get('id') else ('groups', q(a['group']))), body)
     out = {'id': a.get('id') or a['group'], 'state': r.get('state')}

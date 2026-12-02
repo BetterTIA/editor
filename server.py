@@ -917,7 +917,9 @@ def api_edit_detail(data, uid, width=0, root=None):
             'this edit goes that way (%s), so Upload refuses it: make the change by hand (TIA steps)' % why) if why else (
             'it goes through documents alone, but not in a group with a new network, an OB or a GRAPH block, with the TIA '
             'setting "every Upload through SimaticML" or with an Upload without CompileBlock')))
-    if refused and why:
+    if _reorder_only(u):                              # D24: refused by the Upload before any write
+        res['upload_note'] = REORDER_ONLY
+    elif refused and why:
         res['upload_note'] = 'Upload through SimaticML (%s) refused — %s; make the change by hand (TIA steps)' % (why, refused)
     elif u.get('group'):
         res['upload_note'] = 'member of group %s — Upload is on the group page (members in order)' % u['group']['id']
@@ -1484,6 +1486,21 @@ def _upload_guard(s):
                                % (s['unsafe_to_save'], REBUILD_HINT))
 
 
+REORDER_ONLY = 'TIA import does not apply a pure rung reorder — propose the new order as a separate network'
+
+
+def _reorder_only(u):
+    """D24: a LAD network edit whose only change is the order of its rungs / branches (the same graph) -> REORDER_ONLY:
+    neither way writes it (documents: "only the texts", SimaticML: the same graph), the export check would be a MISMATCH."""
+    if u.get('kind', 'network') != 'network' or 'after' not in u or fbd.is_fbd(u['after']):
+        return None
+    try:
+        a, b = _without_call_names(u['after']), _without_call_names(u['before'])
+        return REORDER_ONLY if diff.content_match(a, b)[0] and not diff.content_match(a, b, ordered=True)[0] else None
+    except Exception:                                 # a model the comparison cannot read: the Upload's own checks decide
+        return None
+
+
 PREFER_XML = 'preferred: a documents import re-reads every network of the block (D16)'
 
 
@@ -1515,6 +1532,8 @@ def api_upload(root, data, uid, mcp, timeout=300, portal=None, compile=True):
     _upload_guard(s)
     if u.get('kind') == 'hmi_screen':
         return _upload_hmi(data, uid, u, mcp, timeout, portal)
+    if _reorder_only(u):
+        raise state.StateError('Upload refused before any write: %s' % REORDER_ONLY)
     tia = _tia(s, u['project'], data)
     r = api_upload_plc(root, data, [u], mcp, timeout, portal, tia, _upload_why(root, [u], tia, compile), compile)
     return {'ok': r['ok'], 'message': r['message'], 'write': r['write'], 'edit': state.find(data, uid)[2]}
@@ -2963,10 +2982,12 @@ def api_group_check(root_of, data, gid):
     """Export check of every member (newest export of each block) -> {match: all matched, results}."""
     _, _, members = _group_members(data, gid)
     res, batch = [], {'blocks': {}, 'checks': []}
-    for u in members:
-        k = api_check_export(root_of(u['id']), data, u['id'], {}, batch)
-        res.append({'edit': u['id'], 'match': k['match'], 'export_ts': k['export_ts'], 'note': k['note']})
-    _record_checks(data, batch['checks'], True)
+    try:
+        for u in members:
+            k = api_check_export(root_of(u['id']), data, u['id'], {}, batch)
+            res.append({'edit': u['id'], 'match': k['match'], 'export_ts': k['export_ts'], 'note': k['note']})
+    finally:                                          # a member that fails (no export of its block) keeps the earlier checks
+        _record_checks(data, batch['checks'], True)
     return {'group': gid, 'match': all(x['match'] for x in res), 'results': res, 'view': api_group(data, gid)}
 
 
@@ -2996,6 +3017,7 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
         except state.StateError as e:
             refused.append('%s: %s' % (u['id'], e))
     refused += ['%s: SimaticML (%s): %s' % (u['id'], why, r) for u in plc for r in [why and xml_refused(root, u)] if r]
+    refused += ['%s: %s' % (u['id'], r) for u in plc for r in [_reorder_only(u)] if r]
     if hmis and not refused:                          # D5: the Writer's dry runs, before the PLC part writes anything
         refused += [r for r in [_hmi_dry_runs(mcp, timeout, portal, hmis)] if r]
     if refused:

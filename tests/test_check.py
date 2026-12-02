@@ -204,6 +204,22 @@ class TestExportCheck(unittest.TestCase):
         self.assertEqual({m['state'] for m in g['members']}, {'Checked'})
         self.assertTrue(mcp_server.call_tool(mcp_server.Editor(self.url), 'run_check', {})['isError'])
 
+    def test_group_check_keeps_checks_before_a_failure(self):
+        """D25: a member that fails (here: its check raises) does not lose the checks of the members before it."""
+        ids = [self.req('POST', '/api/edits', {'project': PROJECT, 'block': 'FB_Conveyor', 'nw': n, 'after': {
+            'elements': net['elements'], 'rungs': net['rungs']}})[1]['id']
+            for n in (1, 2) for net in [self.req('GET', '/api/network?project=%s&block=FB_Conveyor&nw=%d' % (PROJECT, n))[1]]]
+        gid = server.api_group_create(self.data, {'edit_ids': ids, 'name': 'two'})['id']
+        real = server.api_check_export
+
+        def second_fails(root, data, uid, body, batch=None):
+            if uid == ids[1]:
+                raise state.StateError('no export of the block')
+            return real(root, data, uid, body, batch)
+        with mock.patch('server.api_check_export', side_effect=second_fails), self.assertRaises(state.StateError):
+            server.api_group_check(lambda uid: self.root, self.data, gid)
+        self.assertEqual([len(state.find(self.data, x)[2].get('checks', [])) for x in ids], [1, 0])
+
 
 if __name__ == '__main__':
     unittest.main()

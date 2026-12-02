@@ -4,7 +4,8 @@
 
 ### Export check and the SimaticML generator (round 16)
 - The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does
-  not write, is a MISMATCH instead of a false Checked (D24). Member quotes are normalised: `."T"` = `.T` (P10).
+  not write, is a MISMATCH instead of a false Checked (D24); the Upload refuses such an edit before any write (409,
+  `upload_note`: propose the new order as a separate network). Member quotes are normalised: `."T"` = `.T` (P10).
 - A group check parses each block export once and records the checks with one save (D25); MCP `run_check {group}`.
 - A hardware identifier on a call pin (`LADDR := "Device~Module"`) is written and compared as TIA's `GlobalConstant`,
   so the Upload no longer refuses an unchanged drive call as "changed in the project" (P7).
