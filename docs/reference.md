@@ -157,6 +157,12 @@ States: `Proposal → Approved → Signed → Checked → Uploaded → Tested`.
   required, 400 without it). It is kept in `disapproved: {reason, time, by}` and in the history, and stays there after
   the edit is reopened, so an AI agent reads it (`get_edit`, `list_edits`) and proposes a fix. A new proposal
   (`/after`, `update_edit`) or `{state: "Proposal"}` reopens it. A group with a Disapproved member is Disapproved.
+- **Tested NOK** (P9) is a side state beside Tested: uploaded and tested on the machine, the test failed. Only from
+  Uploaded with `{state: "Tested NOK", reason}` (what did not work; 400 without it), back only to Uploaded. It records
+  `tested_nok: {reason, version, time, by}` (the version of the Uploaded, like Tested), readable through `GET
+  /api/edits/<id>`, `get_edit`, `list_edits`; MCP `set_state` may set it on the person's report. The retention of
+  Tested (`--tested-retention-days`) does not delete it. A group whose lowest state is Tested with a Tested NOK member
+  is Tested NOK.
 
 | Method | Path | Purpose |
 |---|---|---|
