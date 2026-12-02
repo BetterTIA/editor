@@ -319,7 +319,12 @@ def api_state_tia_fixed(data, project, body):
         if not s.get('unsafe_to_save'):
             raise state.StateError('the project is not marked unsafe to save')
         by = str(body.get('by') or '').strip() if isinstance(body, dict) else ''
-        s.setdefault('unsafe_fixed', []).append({'unsafe': s.pop('unsafe_to_save'), 'time': state.now(), 'by': by})
+        check = s.pop('unsafe_check', None)               # P3: the evidence the operator saw, when it is about this mark
+        s.pop('unsafe_blocks', None)
+        fixed = {'unsafe': s.pop('unsafe_to_save'), 'time': state.now(), 'by': by}
+        if check and check.get('mark') == fixed['unsafe']:
+            fixed['check'] = {k: check[k] for k in ('time', 'blocks')}
+        s.setdefault('unsafe_fixed', []).append(fixed)
         state.save(data, project, s)
     return {'project': project, 'unsafe_to_save': None}
 
@@ -734,6 +739,11 @@ def _upload_hmi(data, uid, u, mcp, timeout, portal):
     calls = hmi_writes(u)
     if not TIA_LOCK.acquire(blocking=False):
         raise state.StateError('another Upload / Check is running — wait until it ends')
+    try:                                              # M4: an Upload that ended meanwhile may have marked the project unsafe
+        _upload_guard(state.load(data, u['project']))
+    except Exception:
+        TIA_LOCK.release()
+        raise
     steps, done = [], []
     try:
         try:
@@ -912,6 +922,8 @@ def api_edit_detail(data, uid, width=0, root=None):
     res['tia'] = s.get('tia')
     if s.get('unsafe_to_save'):
         res['tia_unsafe'] = s['unsafe_to_save']
+        if (s.get('unsafe_check') or {}).get('mark') == s['unsafe_to_save']:
+            res['tia_unsafe_check'] = {k: s['unsafe_check'][k] for k in ('time', 'blocks')}
     k = u.get('checks') or []
     if state.rank(u['state']) >= state.STATES.index('Checked') and k and k[-1].get('match') is False:
         res['warnings'].insert(0, 'The last export check is a MISMATCH, but the change is already %s — the state does not go '
@@ -1453,14 +1465,63 @@ NO_COMPILE = 'no CompileBlock: compiling is left to Rebuild all'
 REBUILD_HINT = 'run Rebuild all in TIA (Compile → Software (rebuild all))'
 
 
-def _upload_guard(s):
+def _upload_guard(s, check=None):
     """A failed Upload that left the project unsafe to save blocks every further Upload (each one starts with SaveProject)
-    until the operator confirms TIA is fixed (api_state_tia_fixed)."""
+    until the operator confirms TIA is fixed (api_state_tia_fixed). check() (P3, at the start of an Upload) -> what TIA says
+    about the marked blocks now, added to the refusal; the mark is never cleared here."""
     if s.get('unsafe_to_save'):
-        raise state.StateError('Upload refused: an earlier Upload left the TIA project unsafe to save (%s). Honza fixes it in '
-                               'TIA first (%s, or close TIA without saving), then confirms with "TIA is fixed" in the TIA '
-                               'settings of a change (POST /api/state/tia/fixed) — that allows Uploads again'
-                               % (s['unsafe_to_save'], REBUILD_HINT))
+        raise state.StateError('Upload refused, nothing was written: an earlier Upload left the TIA project unsafe to save '
+                               '(%s). Honza fixes it in TIA first (%s, or close TIA without saving), then confirms with "TIA '
+                               'is fixed" in the TIA settings of a change (POST /api/state/tia/fixed) — that allows Uploads '
+                               'again%s' % (s['unsafe_to_save'], REBUILD_HINT, check() if check else ''))
+
+
+def _unsafe_blocks(s):
+    """The blocks of the unsafe mark (unsafe_blocks; a mark from before round 15 only as text)."""
+    if s.get('unsafe_blocks'):
+        return s['unsafe_blocks']
+    m = re.search(r'block\(s\) (.+?) inconsistent after|during the Upload of (.+)$', s.get('unsafe_to_save') or '')
+    return [x.strip() for x in (m.group(1) or m.group(2)).split(', ')] if m else []
+
+
+def _unsafe_check(data, project, s, mcp, timeout, portal):
+    """P3: the blocks of the unsafe mark as TIA sees them now (ResolveObjectPath + GetBlockInfo isConsistent, read only)
+    -> text for the refusal; kept as unsafe_check (UI, and the confirmation records it). Clearing the mark stays human."""
+    try:
+        blocks, tia = _unsafe_blocks(s), _tia(s, project, data)
+    except state.StateError:                          # no TIA settings: nothing to check with
+        return ''
+    if not blocks or not TIA_LOCK.acquire(blocking=False):
+        return ''
+    found, steps, sp = {}, [], tia['softwarePath']
+    try:
+        with _client(mcp, 'writer', timeout) as k:
+            _connect(k, steps, portal)
+            for b in blocks:
+                try:
+                    path = (tia['groupPath'] + '/' + b) if tia.get('groupPath') else _path_from_text(_step(
+                        steps, 'ResolveObjectPath', lambda: k.call('ResolveObjectPath', {'softwarePath': sp, 'name': b, 'kind': 'block'})))
+                    info = _json_any(_step(steps, 'GetBlockInfo', lambda: k.call('GetBlockInfo', {'softwarePath': sp, 'blockPath': path})))
+                    v = next((v for d in _dicts(info) for key, v in d.items() if key.lower() == 'isconsistent'), None)
+                    found[b] = v if isinstance(v, bool) else None
+                except Exception:
+                    found[b] = None
+    except Exception as e:
+        return ' · the marked block(s) could not be checked in TIA now (%s)' % _reason(e)[:300]
+    finally:
+        TIA_LOCK.release()
+    with state.LOCK:
+        s2 = state.load(data, project)
+        if s2.get('unsafe_to_save') == s['unsafe_to_save']:
+            s2['unsafe_check'] = {'time': state.now(), 'mark': s['unsafe_to_save'], 'blocks': found}
+            state.save(data, project, s2)
+    bad = [b for b, v in found.items() if v is False]
+    unknown = [b for b, v in found.items() if v is None]
+    if bad or unknown:
+        return ' · CHECKED IN TIA NOW: %s%s' % ('still INCONSISTENT: %s' % ', '.join(bad) if bad else '', (
+            '%snot known: %s' % ('; ' if bad else '', ', '.join(unknown))) if unknown else '')
+    return (' · CHECKED IN TIA NOW: the marked block(s) %s are consistent. If TIA was fixed (Rebuild all, or closed without '
+            'saving), confirm "TIA is fixed" — the editor does not clear the mark by itself' % ', '.join(found))
 
 
 PREFER_XML = 'preferred: a documents import re-reads every network of the block (D16)'
@@ -1491,7 +1552,7 @@ def api_upload(root, data, uid, mcp, timeout=300, portal=None, compile=True):
                                'alone it leaves the block half changed' % (uid, u['group']['order'], u['group']['id']))
     if _is_f_edit(root, u):
         raise state.StateError('F-block: no Upload — make the change by hand following the TIA steps')
-    _upload_guard(s)
+    _upload_guard(s, lambda: _unsafe_check(data, u['project'], s, mcp, timeout, portal))
     if u.get('kind') == 'hmi_screen':
         return _upload_hmi(data, uid, u, mcp, timeout, portal)
     tia = _tia(s, u['project'], data)
@@ -1529,9 +1590,15 @@ def _compiled(r, block=None):
         j = json.loads(r)
     except (TypeError, ValueError):
         j = None
-    still = next((v for k, v in j.items() if k.lower() == 'stillinconsistent'), None) if isinstance(j, dict) else None
+    field = lambda d, name: next((v for k, v in d.items() if k.lower() == name), None) if isinstance(d, dict) else None
+    still, count = field(j, 'stillinconsistent'), field(field(j, 'meta'), 'stillinconsistent')
     i = (r or '').find('still inconsistent after the compile')
-    names = ' | '.join(map(str, still)) if isinstance(still, list) else r[i:i + 4000] if i >= 0 else ''
+    if isinstance(still, list):                       # CompileSoftware: the full list
+        names = ' | '.join(map(str, still))
+    elif count == 0:                                  # M3: the structured count says none, no text search
+        names = ''
+    else:                                             # fallback: the message, without CompileBlock's "Other inconsistent blocks"
+        names = r[i:i + 4000].split(' Other inconsistent blocks in the PLC')[0] if i >= 0 else ''
     # a whole name: FB1 is not FB12 (the list holds paths 'Group/FB1', ' (fail-safe)' appended)
     if names and (block is None or re.search(r'(?<!\w)%s(?!\w)' % re.escape(block), names)):
         raise s7dcl_write.WriteError('%s still inconsistent after the compile: %s' % (block or 'the block is', names[:600]))
@@ -1542,12 +1609,40 @@ def _compiled(r, block=None):
     return r
 
 
-def _content_hash(r):
-    try:
-        j = json.loads(r)
-    except (TypeError, ValueError):
-        return None
-    return next((v for k, v in j.items() if k.lower() == 'contenthash' and v), None) if isinstance(j, dict) else None
+def _content_hash(r, name=None):
+    """contentHash of an export answer: ExportXmlBlock at the top, ExportBlocksAsDocuments per item (M5: the item of name)."""
+    for d in _dicts(_json_any(r)):
+        h = next((v for k, v in d.items() if k.lower() == 'contenthash' and v), None)
+        if h and (name is None or str(d.get('name', name)) == name):
+            return h
+    return None
+
+
+ABSOLUTE_DB = re.compile(r'(?i)%DB\d+\.DB[XBWD]\d+(?:\.\d)?')
+
+
+def _absolute_db(file):
+    """P15: a documents import re-reads every network, and TIA does not parse its own export of an absolute DB access
+    ('mismatched input DBW2 expecting DBANY_ABSOLUTE_ADDRESS_IDENTIFIER') -> the first one in the .s7dcl, else None."""
+    with open(file, encoding='utf-8-sig', errors='replace') as f:
+        m = ABSOLUTE_DB.search(f.read())
+    return m.group(0) if m else None
+
+
+def _group_has_f(root, project, grp):
+    """D23 / P1: does the block group grp (subgroups included) hold a fail-safe block in the newest export? Unknown = yes."""
+    pre = ('Blocks/%s/' % grp.strip('/')).lower()
+    files = [p for k, p in catalog._latest(root, project, '.s7dcl', 'Blocks').items()
+             if k.replace(os.sep, '/').lower().startswith(pre)]
+    for p in files:
+        with open(p, encoding='utf-8-sig', errors='replace') as f:
+            if re.search(r'S7_Safety\s*:=\s*"TRUE"', f.read(20_000)):
+                return True
+    return not files
+
+
+class NotExported(s7dcl_write.WriteError):
+    """TIA exports no inconsistent block, and compiling it did not help: documents would not export it either."""
 
 
 def _has_f_blocks(root, project):
@@ -1571,37 +1666,59 @@ def _tia_gone(k, step, portal_id):
     return None
 
 
-def _set_unsafe(data, project, why):
+def _set_unsafe(data, project, why, blocks=None):
     with state.LOCK:
         s = state.load(data, project)
         s['unsafe_to_save'] = '%s: %s' % (state.now(), why[:600])
+        s['unsafe_blocks'] = list(blocks or [])
+        s.pop('unsafe_check', None)
         state.save(data, project, s)
+
+
+def _written(order, done, bad, gone):
+    """D22: what a failed Upload left in TIA, in plain words -> the start of its message."""
+    ids = lambda b: ', '.join(u['id'] for u in order if u['block'] == b)
+    changed = [b for b, _, _ in done] if gone else list(dict.fromkeys(bad))
+    restored = [] if gone else [b for b, _, _ in done if b not in bad]
+    if changed:
+        return 'WRITTEN PARTIALLY: %s — not back as before in TIA (changed or inconsistent)%s. ' % (
+            '; '.join('%s (%s)' % (b, ids(b)) for b in changed), '; restored: ' + ', '.join(restored) if restored else '')
+    if restored:
+        return 'NOTHING REMAINS WRITTEN: %s imported, then restored from the export before the write. ' % ', '.join(restored)
+    return 'NOTHING WAS WRITTEN. '
 
 
 def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, compile=True):
     """Upload of PLC edits (one edit or the PLC members of a group; all Approved, non-safety): one export, one import and
     one compile per block, the members applied in the order interface → new networks → changes; the blocks in the order of
     their first member (a block with an interface edit before the blocks that call it).
-    - why = None: documents — ExportBlocksAsDocuments → edit the .s7dcl → PreviewImport → ImportFromDocuments Override;
-      network texts after the compile through SetNetworkText (+ CompileBlock).
+    - why = None: documents — ExportBlocksAsDocuments → edit the .s7dcl → PreviewImport → ImportFromDocuments Override
+      {expectedContentHash} (M5); network texts after the compile through SetNetworkText (+ CompileBlock).
     - why = text: SimaticML (E4/E5/E7) — ExportXmlBlock → edit → ImportXmlBlock {expectedContentHash}; OB: GetBlockInfo.
     Safety of the write:
+    - P15: before the first write every block is prepared (export — an inconsistent block compiled first —, the edit,
+      PreviewImport); one that cannot be → StateError (409), nothing written. A block with an absolute DB access (%DB1.DBW2)
+      never goes through documents (TIA does not read them back, nor the restore). P2 (27. 11.): without compile these
+      exports are the ones imported; with compile a block after the first import is exported again (its CallInfo after an
+      interface change, P2 24. 11.).
     - D4: SaveProject once, right before the first import (TIA settings save = 'no' turns it off), so a TIA crash loses
       nothing; a Writer that dies or a TIA instance that is gone after a failed Writer call → 'TIA PORTAL MAY HAVE CRASHED',
       nothing is restored.
-    - D20b: when CompileBlock fails, CompileSoftware — only for a PLC without F-blocks (it would compile the safety program,
-      which stays with the operator).
-    - D12: compile=False — no compile at all; the edits go Signed with the note 'waiting for Rebuild all'.
+    - D20b / D23 / P1: when CompileBlock fails, CompileBlock of the block's group (only when no F-block is in it; never
+      allowFailsafe), then CompileSoftware — only for a PLC without F-blocks (it would compile the safety program).
+    - D12: compile=False — no compile after the import; the edits go Signed with the note 'waiting for Rebuild all'.
     - E8 / D10b: when anything fails after the first import, every block already imported gets its export from before the
       write back and is compiled the same way; a block that is not consistent afterwards → 'BLOCK INCONSISTENT — DO NOT SAVE
-      THE PROJECT', and the project is marked unsafe to save (_upload_guard). -> {ok, message, write, edits}"""
+      THE PROJECT', and the project is marked unsafe to save (_upload_guard).
+    - D22: a failure says NOTHING WAS WRITTEN / NOTHING REMAINS WRITTEN (imported, then restored) / WRITTEN PARTIALLY.
+    -> {ok, message, write, edits}"""
     project = members[0]['project']
     order = sorted(members, key=lambda u: (UPLOAD_ORDER.get(u.get('kind', 'network'), 2), (u.get('group') or {}).get('order', 0)))
     if why:
         refused = ['%s: %s' % (u['id'], r) for u in order for r in [xml_refused(root, u)] if r]
         if refused:                                   # before the first write
-            raise state.StateError('Upload through SimaticML (%s) refused — %s; make the change by hand (TIA steps)'
-                                   % (why, '; '.join(refused)))
+            raise state.StateError('Upload through SimaticML (%s) refused, nothing was written — %s; make the change by hand '
+                                   '(TIA steps)' % (why, '; '.join(refused)))
     if not TIA_LOCK.acquire(blocking=False):
         raise state.StateError('another Upload / Check is running — wait until it ends')
     try:                                              # an Upload that ended meanwhile may have marked the project unsafe
@@ -1612,129 +1729,190 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
     save, software = tia.get('save') != 'no', compile and not _has_f_blocks(root, project)
     steps, work, done, restore, bad, previews = [], tempfile.mkdtemp(prefix='tiac_upload_'), [], [], [], []
     saved, gone, fallback, xml_blocks = False, None, [], []
+    sp = tia['softwarePath']
 
     def step(name, fn):
         return _step(steps, name, fn)
 
     def consistent(k, sp, bpath, label=''):
-        """CompileBlock; when it fails, CompileSoftware (D20b) if allowed; raises when the block stays inconsistent.
-        Openness V21 has no 'rebuild all' (round W7): what CompileSoftware does not fix needs Rebuild all by hand."""
-        block = bpath.rsplit('/', 1)[-1]
+        """CompileBlock; when it fails, CompileBlock of its group (D23 / P1: a block that compiles only with the blocks of its
+        group) when the group holds no F-block, then CompileSoftware (D20b) if allowed; raises when the block stays
+        inconsistent. Never allowFailsafe. Openness V21 has no 'rebuild all' (round W7): what this does not fix needs Rebuild
+        all by hand."""
+        block, grp = bpath.rsplit('/', 1)[-1], bpath.rsplit('/', 1)[0] if '/' in bpath else ''
+        dead = lambda: k.p is None or k.p.poll() is not None
         try:
             step(label + 'CompileBlock', lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': bpath}), block))
-        except Exception as e1:
-            if not software or k.p is None or k.p.poll() is not None:
+            return
+        except Exception as e:
+            if dead():
                 raise
+            first, errors = e, ['CompileBlock: ' + _reason(e)[:500]]
+        if grp and not _group_has_f(root, project, grp):
             try:
-                step(label + 'CompileSoftware', lambda: _compiled(k.call('CompileSoftware', {'softwarePath': sp},
-                                                                        max(timeout, OPEN_TIMEOUT)), block))
-            except Exception as e2:
-                raise s7dcl_write.WriteError('CompileBlock: %s · then CompileSoftware: %s' % (_reason(e1)[:500], _reason(e2)[:500]))
+                step(label + 'CompileBlock (group %s)' % grp,
+                     lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': grp}), block))
+                return
+            except Exception as e:
+                if dead():
+                    raise
+                errors.append('then CompileBlock of the group %s: %s' % (grp, _reason(e)[:500]))
+        if not software:
+            if len(errors) == 1:
+                raise first
+            raise s7dcl_write.WriteError(' · '.join(errors))
+        try:
+            step(label + 'CompileSoftware', lambda: _compiled(k.call('CompileSoftware', {'softwarePath': sp},
+                                                                    max(timeout, OPEN_TIMEOUT)), block))
+        except Exception as e:
+            raise s7dcl_write.WriteError(' · '.join(errors + ['then CompileSoftware: ' + _reason(e)[:500]]))
+
+    def exported(k, bpath, name, export, find):
+        """export = (step, fn); TIA exports no inconsistent block (ExportXmlBlock refuses it, a documents export skips it):
+        compile it (consistent(), before any write of it) and export again -> (answer, find())."""
+        try:
+            r = step(*export)
+        except Exception as e:
+            if 'inconsistent' not in str(e).lower():
+                raise
+            r = None
+        if find():
+            return r, find()
+        try:
+            consistent(k, sp, bpath)
+        except Exception as e:
+            raise NotExported('%s is inconsistent and does not compile (%s) — TIA exports no inconsistent block; compile it '
+                              'or its group in TIA, or %s' % (name, _reason(e)[:500], REBUILD_HINT))
+        r = step(*export)
+        if not find():
+            raise NotExported('the Writer did not export %s — compile the block in TIA' % name)
+        return r, find()
+
+    def prepare(k, block, base, where=None):
+        """Everything before the import of one block, nothing of it written -> {xml, bpath, file, mine, imp, back, ob, info0,
+        fallback, preview}; raises when the block cannot be written. where = (groupPath, blockPath) already resolved."""
+        mine = sorted((u for u in order if u['block'] == block), key=_insert_key)   # D11
+        if where:
+            grp, bpath = where
+        else:
+            grp = tia.get('groupPath')
+            if not grp:
+                fpath = _path_from_text(step('ResolveObjectPath', lambda: k.call(
+                    'ResolveObjectPath', {'softwarePath': sp, 'name': block, 'kind': 'block'})))
+                grp = fpath.rsplit('/', 1)[0] if '/' in fpath else ''
+            bpath = (grp + '/' if grp else '') + block
+        p = {'grp': grp, 'bpath': bpath, 'mine': mine, 'xml': bool(why), 'ob': None, 'info0': None, 'fallback': None,
+             'preview': None}
+        if p['xml']:
+            folder = os.path.join(work, base, 'export', block)
+            file = os.path.join(folder, block + '.xml')
+            try:
+                r, _ = exported(k, bpath, block + '.xml', ('ExportXmlBlock', lambda: k.call('ExportXmlBlock', {
+                    'softwarePath': sp, 'blockPath': bpath, 'exportPath': folder, 'preservePath': False})),
+                    lambda: file if os.path.exists(file) else None)
+                with open(file, 'rb') as f:
+                    raw = f.read()
+                bom, text = raw.startswith(b'\xef\xbb\xbf'), raw.decode('utf-8-sig')
+                new, notes = step('Edit the SimaticML', lambda: simaticml.edit_block(
+                    text, mine, lambda nets, u: _find_network(nets, u)[0], _call_params(root, project, text)))
+                steps[-1]['message'] = ('%s: %s' % (block, '; '.join(notes)))[:1000]
+                out = os.path.join(work, base, 'import', block + '.xml')
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                _write_text(out, bom, new)
+                p['imp'] = ('ImportXmlBlock', {'softwarePath': sp, 'groupPath': grp, 'importPath': out})
+                h = _content_hash(r)
+                if h:
+                    p['imp'][1]['expectedContentHash'] = h
+                # the Writer returns no hash after an import: the restore cannot pass expectedContentHash
+                p['back'] = ('ImportXmlBlock', {'softwarePath': sp, 'groupPath': grp, 'importPath': file})
+                p['ob'], p['file'] = simaticml.ob_attributes(text), file
+                if p['ob']:
+                    p['info0'] = step('GetBlockInfo before', lambda: k.call('GetBlockInfo', {'softwarePath': sp, 'blockPath': bpath}))
+            except Exception as e:
+                if why != PREFER_XML or isinstance(e, NotExported):
+                    raise
+                p['xml'] = False                      # refused before any write of this block: documents (D16 preference)
+                p['fallback'] = '%s (SimaticML: %s)' % (block, _reason(e)[:300])
+        if not p['xml']:
+            folder = os.path.join(work, base, 'documents' if why else 'export', block)
+            find = lambda: next(iter(glob.glob(os.path.join(folder, '**', block + '.s7dcl'), recursive=True)), None)
+            r, file = exported(k, bpath, block + '.s7dcl', ('ExportBlocksAsDocuments', lambda: k.call('ExportBlocksAsDocuments', {
+                'softwarePath': sp, 'exportPath': folder, 'regexName': '^%s$' % re.escape(block), 'preservePath': False})), find)
+            src = os.path.dirname(file)
+            via = ('it was refused: ' + p['fallback']) if p['fallback'] else (
+                'TIA setting "every Upload through SimaticML" — it refuses before any write what it cannot write')
+            absolute = _absolute_db(file)
+            if absolute:                              # P15: the import and its restore would both fail on it
+                raise s7dcl_write.WriteError(
+                    '%s has an absolute DB access (%s) — TIA does not import its own documents of it back ("expecting '
+                    'DBANY_ABSOLUTE_ADDRESS_IDENTIFIER"), so it does not go through documents; upload it through SimaticML '
+                    '(%s) or make the change by hand' % (block, absolute, via))
+            repeated = s7dcl_write.repeated_ids(_res_text(file)[1])
+            if repeated:                              # D1: TIA would refuse its own export ("corrupted data")
+                raise s7dcl_write.WriteError(
+                    '%s.s7res repeats the MLC id(s) %s — TIA does not import these documents back (corrupted data); upload '
+                    'this block through SimaticML (%s)' % (block, ', '.join(repeated[:5]), via))
+            orig = os.path.join(work, base, 'restore', block)
+            shutil.copytree(src, orig)
+            for u in mine:
+                step({'interface': 'Add interface members in .s7dcl', 'new_network': 'Insert the network in .s7dcl'}.get(
+                    u.get('kind'), 'Replace the network in .s7dcl'), lambda: _replace_in_file(file, u))
+            p['preview'] = step('PreviewImport', lambda: k.call('PreviewImport', {
+                'softwarePath': sp, 'importPath': src, 'kind': 'block', 'groupPath': grp}))
+            args = {'softwarePath': sp, 'groupPath': grp, 'importPath': src, 'fileNameWithoutExtension': block,
+                    'importOption': 'Override'}
+            p['back'] = ('ImportFromDocuments', dict(args, importPath=orig))      # no hash: the block changed by then
+            h = _content_hash(r, block)
+            p['imp'] = ('ImportFromDocuments', dict(args, expectedContentHash=h) if h else args)     # M5
+            p['file'] = file
+        return p
     try:
-        sp = tia['softwarePath']
         blocks = list(dict.fromkeys(u['block'] for u in order))
         try:
             with _client(mcp, 'writer', timeout) as k:
                 pid = _connect(k, steps, portal)
+                pre, cur = {}, blocks[0]
+                try:                                  # P15: every block, before the first write
+                    for cur in blocks:
+                        pre[cur] = prepare(k, cur, '')
+                except Exception as e:
+                    if k.p is None or k.p.poll() is not None:
+                        raise                         # the Writer died: recorded below as a stopped Upload
+                    raise state.StateError('Upload refused before any write — NOTHING WAS WRITTEN. %s cannot be written: %s'
+                                           % (cur, _reason(e)[:2000]))
                 try:
                     for block in blocks:
-                        mine = sorted((u for u in order if u['block'] == block), key=_insert_key)   # D11
-                        grp = tia.get('groupPath')
-                        if not grp:
-                            fpath = _path_from_text(step('ResolveObjectPath', lambda: k.call(
-                                'ResolveObjectPath', {'softwarePath': sp, 'name': block, 'kind': 'block'})))
-                            grp = fpath.rsplit('/', 1)[0] if '/' in fpath else ''
-                        bpath = (grp + '/' if grp else '') + block
-                        folder = os.path.join(work, 'export', block)
-                        ob, xml = None, bool(why)
-                        if xml:
-                            try:
-                                export = lambda: k.call('ExportXmlBlock', {'softwarePath': sp, 'blockPath': bpath,
-                                                                           'exportPath': folder, 'preservePath': False})
-                                r = step('ExportXmlBlock', export)
-                                file = os.path.join(folder, block + '.xml')
-                                if not os.path.exists(file):          # TIA exports no inconsistent block
-                                    step('CompileBlock', lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': bpath})))
-                                    r = step('ExportXmlBlock', export)
-                                if not os.path.exists(file):
-                                    raise s7dcl_write.WriteError('the Writer did not export %s.xml — compile the block in TIA' % block)
-                                with open(file, 'rb') as f:
-                                    raw = f.read()
-                                bom, text = raw.startswith(b'\xef\xbb\xbf'), raw.decode('utf-8-sig')
-                                new, notes = step('Edit the SimaticML', lambda: simaticml.edit_block(
-                                    text, mine, lambda nets, u: _find_network(nets, u)[0], _call_params(root, project, text)))
-                                steps[-1]['message'] = ('%s: %s' % (block, '; '.join(notes)))[:1000]
-                                out = os.path.join(work, 'import', block + '.xml')
-                                os.makedirs(os.path.dirname(out), exist_ok=True)
-                                _write_text(out, bom, new)
-                                imp = ('ImportXmlBlock', {'softwarePath': sp, 'groupPath': grp, 'importPath': out})
-                                h = _content_hash(r)
-                                if h:
-                                    imp[1]['expectedContentHash'] = h
-                                # the Writer returns no hash after an import: the restore cannot pass expectedContentHash
-                                back = ('ImportXmlBlock', {'softwarePath': sp, 'groupPath': grp, 'importPath': file})
-                                ob = simaticml.ob_attributes(text)
-                                info0 = step('GetBlockInfo before', lambda: k.call(
-                                    'GetBlockInfo', {'softwarePath': sp, 'blockPath': bpath})) if ob else None
-                            except Exception as e:
-                                if why != PREFER_XML:
-                                    raise
-                                xml = False             # refused before any write of this block: documents (D16 preference)
-                                fallback.append('%s (SimaticML: %s)' % (block, _reason(e)[:300]))
-                        if not xml:
-                            if why:                               # the fallback: not next to the SimaticML export
-                                folder = os.path.join(work, 'documents', block)
-                            export = lambda: k.call('ExportBlocksAsDocuments', {
-                                'softwarePath': sp, 'exportPath': folder, 'regexName': '^%s$' % re.escape(block),
-                                'preservePath': False})
-                            step('ExportBlocksAsDocuments', export)
-                            files = glob.glob(os.path.join(folder, '**', block + '.s7dcl'), recursive=True)
-                            if not files:                         # TIA exports no inconsistent block (a hand edit, an Upload that stopped)
-                                step('CompileBlock', lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': bpath})))
-                                step('ExportBlocksAsDocuments', export)
-                                files = glob.glob(os.path.join(folder, '**', block + '.s7dcl'), recursive=True)
-                            if not files:
-                                raise s7dcl_write.WriteError('the Writer did not export %s.s7dcl — compile the block in TIA' % block)
-                            file, src = files[0], os.path.dirname(files[0])
-                            repeated = s7dcl_write.repeated_ids(_res_text(file)[1])
-                            if repeated:                          # D1: TIA would refuse its own export ("corrupted data")
-                                raise s7dcl_write.WriteError(
-                                    '%s.s7res repeats the MLC id(s) %s — TIA does not import these documents back (corrupted '
-                                    'data); upload this block through SimaticML (%s)' % (block, ', '.join(repeated[:5]), (
-                                        'it was refused: ' + fallback[-1]) if fallback and fallback[-1].startswith(block + ' (')
-                                    else 'TIA setting "every Upload through SimaticML" — it refuses before any write what it '
-                                    'cannot write'))
-                            orig = os.path.join(work, 'restore', block)
-                            shutil.copytree(src, orig)
-                            for u in mine:
-                                step({'interface': 'Add interface members in .s7dcl', 'new_network': 'Insert the network in .s7dcl'}.get(
-                                    u.get('kind'), 'Replace the network in .s7dcl'), lambda: _replace_in_file(file, u))
-                            previews.append(step('PreviewImport', lambda: k.call('PreviewImport', {
-                                'softwarePath': sp, 'importPath': src, 'kind': 'block', 'groupPath': grp})))
-                            imp = ('ImportFromDocuments', {'softwarePath': sp, 'groupPath': grp, 'importPath': src,
-                                                           'fileNameWithoutExtension': block, 'importOption': 'Override'})
-                            back = (imp[0], dict(imp[1], importPath=orig))
-                        if xml:
+                        p = pre.pop(block)
+                        if done and compile:          # an earlier import may change it (CallInfo, consistency): export again
+                            p = prepare(k, block, 'again', (p['grp'], p['bpath']))
+                        elif done:                    # P2: its export from before the first import; the block may be
+                            p['imp'][1].pop('expectedContentHash', None)   # inconsistent now and the check would refuse it
+                        bpath, file = p['bpath'], p['file']
+                        if p['fallback']:
+                            fallback.append(p['fallback'])
+                        if p['preview']:
+                            previews.append(p['preview'])
+                        if p['xml']:
                             xml_blocks.append(block)
                         if save and not saved:                    # D4: nothing of before the Upload is lost if TIA goes down
                             step('SaveProject', lambda: k.call('SaveProject', {}))
                             saved = True
-                        done.append((block, bpath, back))         # from now on the block may be changed: restore on failure
+                        done.append((block, bpath, p['back']))    # from now on the block may be changed: restore on failure
                         try:
-                            step(imp[0], lambda: k.call(*imp))
+                            step(p['imp'][0], lambda: k.call(*p['imp']))
                         except Exception as e:
                             if 'state_changed' in str(e):         # refused before the write: someone else's change stays
                                 done.pop()
                             raise
                         if compile:
                             consistent(k, sp, bpath)
-                        if ob:
+                        if p['ob']:
                             info = step('GetBlockInfo', lambda: k.call('GetBlockInfo', {'softwarePath': sp, 'blockPath': bpath}))
-                            wrong = simaticml.ob_mismatch(ob, info) or simaticml.info_changed(info0, info)
+                            wrong = simaticml.ob_mismatch(p['ob'], info) or simaticml.info_changed(p['info0'], info)
                             if wrong:
                                 steps[-1].update(ok=False, message=('OB changed: ' + wrong)[:1000])
                                 raise simaticml.XmlError('OB %s after the import: %s' % (block, wrong))
-                        for u in mine if not xml else []:
+                        for u in p['mine'] if not p['xml'] else []:
                             texts = _network_texts(u, file)
                             if texts:                             # title / comment: the Writer edits the texts of the imported block
                                 arg = {'softwarePath': sp, 'blockPath': bpath, 'network': texts[0], 'dryRun': False}
@@ -1755,8 +1933,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                     if fallback:
                         message += ' · through documents: %s' % '; '.join(fallback)
                     if steps and steps[-1]['step'] == 'SaveProject' and not steps[-1]['ok']:
-                        message += (' — nothing was written; to upload without saving first, untick "save the project '
-                                    'before Upload" in the TIA settings')
+                        message += ' — to upload without saving first, untick "save the project before Upload" in the TIA settings'
                     gone = done and _tia_gone(k, step, pid)          # D4: a failure after the first import — is TIA still there?
                     for block, bpath, back in reversed(done if not gone else []):   # E8: back to the export from before the write
                         try:
@@ -1781,6 +1958,8 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                             restore.append('%s restored from the export before the write, but it does not compile (%s)%s'
                                            % (block, _reason(e3)[:300], hashless))
                             bad.append(block)
+        except state.StateError:                      # P15: refused before any write (409)
+            raise
         except mcp_client.MCPError as e:
             ok, message = False, CONNECTION_ERROR + _reason(e)
         except SnapshotError as e:
@@ -1792,6 +1971,8 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
         elif done and not ok and not gone:
             message += ' · the block(s) %s may be changed and were not restored — check them in TIA' % ', '.join(b[0] for b in done)
             bad += [b[0] for b in done]
+        if not ok:                                    # D22
+            message = _written(order, done, bad, gone) + message
         unsafe = None
         if gone:                                      # D4
             unsafe = 'TIA Portal may have crashed during the Upload of %s' % ', '.join(b[0] for b in done)
@@ -1825,7 +2006,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
             _write(data, u['id'], write, 'Signed' if ok else None, 'TIAC_Writer',
                    None if compile else 'not compiled — waiting for Rebuild all')
         if unsafe:
-            _set_unsafe(data, project, unsafe)
+            _set_unsafe(data, project, unsafe, bad if not gone else [b[0] for b in done])
     finally:
         shutil.rmtree(work, ignore_errors=True)
         TIA_LOCK.release()
@@ -2962,7 +3143,7 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
     not_ready = ['%s (%s)' % (u['id'], u['state']) for u in members if u['state'] != 'Approved']
     if not_ready:
         raise state.StateError('Upload of a group only when every member is Approved: %s' % ', '.join(not_ready))
-    _upload_guard(s)
+    _upload_guard(s, lambda: _unsafe_check(data, project, s, mcp, timeout, portal))
     plc = [u for u in members if u.get('kind') != 'hmi_screen']
     hmis = [u for u in members if u.get('kind') == 'hmi_screen']
     tia = _tia(s, project, data) if plc else {}
@@ -2977,21 +3158,24 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
     if hmis and not refused:                          # D5: the Writer's dry runs, before the PLC part writes anything
         refused += [r for r in [_hmi_dry_runs(mcp, timeout, portal, hmis)] if r]
     if refused:
-        raise state.StateError('Upload of group %s refused before any write — %s. Nothing was written; make these members by '
+        raise state.StateError('Upload of group %s refused before any write — %s. NOTHING WAS WRITTEN; make these members by '
                                'hand (TIA steps), then "Written by hand → Signed"' % (gid, ' · '.join(refused)))
     res, ok, via = [], True, None
     if plc:
         r = api_upload_plc(root, data, plc, mcp, timeout, portal, tia, why, compile)
         res += [{'edit': x, 'ok': r['ok'], 'message': r['message']} for x in r['edits']]
         ok, via = r['ok'], r['write'].get('via')
-    for u in hmis if ok else []:
+    for u in hmis:
+        if not ok:                                    # D22: said for every member, not only for the one that failed
+            res.append({'edit': u['id'], 'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: the Upload stopped '
+                                                                  'before it'})
+            continue
         try:
             r = _upload_hmi(data, u['id'], u, mcp, timeout, portal)
         except state.StateError as e:                 # e.g. another Upload took the lock: nothing written for this member
-            r = {'ok': False, 'message': str(e)}
+            r = {'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: %s' % e}
         res.append({'edit': u['id'], 'ok': r['ok'], 'message': r['message']})
-        if not r['ok']:
-            break
+        ok = r['ok']
     ok = len(res) == len(members) and all(x['ok'] for x in res)
     return dict({'group': gid, 'ok': ok, 'results': res, 'view': api_group(data, gid)}, **({'via': via} if via else {}))
 

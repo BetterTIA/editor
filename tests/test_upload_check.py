@@ -196,7 +196,7 @@ class TestUploadCheck(unittest.TestCase):
         uid = self.proposal(ops=self.OPS)
         s, r = self.req('POST', '/api/edits/%s/upload' % uid)
         self.assertEqual((s, r['ok'], r['edit']['state']), (200, False, 'Approved'))
-        self.assertTrue(r['message'].startswith('More than one TIA Portal instance'), r['message'])
+        self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. More than one TIA Portal instance'), r['message'])
         self.assertEqual([k['step'] for k in r['edit']['writes'][0]['steps']], ['GetPortals'])
         self.stop()                                                            # Writer that cannot be started
         self.srv = server.create_server(0, self.root, self.data, mcp={'writer': ([os.path.join(self.tia, 'not.exe')], None)})
@@ -232,7 +232,7 @@ class TestUploadCheck(unittest.TestCase):
         uid = self.proposal(ops=self.OPS)
         s, r = self.req('POST', '/api/edits/%s/upload' % uid)
         self.assertEqual((s, r['ok'], r['edit']['state']), (200, False, 'Approved'))
-        self.assertTrue(r['message'].startswith('TIA Portal is not running'), r['message'])
+        self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. TIA Portal is not running'), r['message'])
         with open(os.path.join(self.tia, 'calls.jsonl'), encoding='utf-8') as f:
             self.assertEqual([json.loads(x)['tool'] for x in f], ['GetPortals'])     # no Connect = TIA not started
 
@@ -277,9 +277,10 @@ class TestUploadCheck(unittest.TestCase):
             with open(os.path.join(src, f), encoding='utf-8-sig') as a, \
                     open(os.path.join(self.tia, 'Conveyor', f), 'w', encoding='utf-8') as b:
                 b.write(a.read().replace('#Ready )', '#Ready_Changed )', 1))
-        s, r = self.req('POST', '/api/edits/%s/upload' % uid)
-        self.assertEqual((s, r['ok'], r['edit']['state']), (200, False, 'Approved'))
-        self.assertIn('changed in the project since the proposal', r['message'])
+        s, r = self.req('POST', '/api/edits/%s/upload' % uid)            # P15: refused before any write
+        self.assertEqual((s, self.req('GET', '/api/edits/' + uid)[1]['edit']['state']), (409, 'Approved'))
+        self.assertIn('NOTHING WAS WRITTEN', r['error'])
+        self.assertIn('changed in the project since the proposal', r['error'])
         self.assertFalse(os.path.exists(os.path.join(self.tia, 'imports.jsonl')))       # nothing was imported
 
 

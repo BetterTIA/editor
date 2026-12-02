@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Upload guard (round 15)
+- Every block of an Upload is prepared before the first write (export, the edit, `PreviewImport`); a block that cannot be
+  (inconsistent and not compilable, the network changed in TIA, a repeated MLC id…) refuses the Upload with 409 and
+  "NOTHING WAS WRITTEN" — no `SaveProject`, no import (P15). `ExportXmlBlock` of an inconsistent block (the Writer refuses
+  it) compiles the block and exports again instead of falling back to documents.
+- A block with an absolute DB access (`%DB1.DBW2`) in any network never goes through documents — TIA does not read its own
+  documents of it back, nor the restore (P15).
+- Every failed Upload starts with what is in TIA now: `NOTHING WAS WRITTEN`, `NOTHING REMAINS WRITTEN` (imported, then
+  restored) or `WRITTEN PARTIALLY: <block> (<edits>)`; HMI members of a stopped group say so, too (D22).
+- When `CompileBlock` of a block fails after the import or the restore, `CompileBlock` of its block group follows (only
+  when the newest export has no F-block in the group; never `allowFailsafe`), before `CompileSoftware` / BLOCK
+  INCONSISTENT (D23, P1 27. 11.).
+- Upload without compile over several blocks uses the exports taken before the first import (P2 27. 11.); with compile, a
+  block after the first import is still exported again (its calls after an interface change).
+- An Upload into a project marked unsafe to save checks the marked blocks in TIA (`GetBlockInfo`, read only) and says
+  whether they are consistent; the UI shows it next to *TIA is fixed*, and the confirmation keeps it. The mark is never
+  cleared by the editor (P3 27. 11.).
+- `ImportFromDocuments` gets the `contentHash` of `ExportBlocksAsDocuments` as `expectedContentHash` (M5); "still
+  inconsistent" is read from the Writer's structured count first (M3); the HMI Upload checks the unsafe mark again under
+  the Upload lock (M4).
+
 - HMI Upload deletes and creates screen items and sets new dynamizations, visibility and fonts (`DeleteHmiScreenItems`, `CreateHmiScreenItems`, `SetHmiItemDynamization`, `SetHmiDynamizationTag`, `SetHmiItemAttribute`); every Writer call runs as a dry run before the first write, and in a group the HMI dry runs run before the PLC part writes anything. Still by hand: a new screen, a changed type, a removed binding, color or font (D5); a dry run that warns of a tag that is no HMI tag refuses too, and a batch call that skipped an item counts as written.
 ### Upload route and the documents way (round 11)
 - Upload goes through SimaticML by default whenever it writes every member: a documents import re-reads every network of

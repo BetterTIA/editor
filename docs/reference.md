@@ -482,17 +482,39 @@ TIAC_Writer (MCP over stdio, `mcp_client.py`) and:
    `comment_after` go into the documents (D17b: a new MLC id in the network's attribute block and its record in the
    `.s7res`, in the order of the uses; the old record goes when nothing uses it). Documents whose `.s7res` repeats an MLC
    id are not imported (D1: TIA refuses its own export as corrupted data) — the message offers SimaticML,
+   A block with an **absolute DB access** (`%DB1.DBW2`) in any network never goes through documents (P15: TIA does not
+   parse its own export of it back — "expecting DBANY_ABSOLUTE_ADDRESS_IDENTIFIER" —, and the restore would fail the same
+   way); the message offers SimaticML,
 5. `PreviewImport {softwarePath, importPath, kind: "block", groupPath}` (the text is stored in the record as `preview`),
 6. `SaveProject {}` — once per Upload, right before the first import (D4: a TIA crash during the import or the compile
    then loses nothing of before the Upload; turned off by the TIA setting `save: "no"`, UI *save the project before
    Upload*). When it fails, nothing is written,
-7. `ImportFromDocuments {softwarePath, groupPath, importPath, fileNameWithoutExtension: block, importOption: "Override"}`,
+7. `ImportFromDocuments {softwarePath, groupPath, importPath, fileNameWithoutExtension: block, importOption: "Override",
+   expectedContentHash}` — the `contentHash` of the block's item in the `ExportBlocksAsDocuments` answer (M5; the Writer
+   refuses with `state_changed` when the block changed since, then nothing is restored); left out when the Writer gives none,
 8. `CompileBlock {softwarePath, path: "Group/Block"}` — an imported block is inconsistent until it compiles, and TIA
    exports no inconsistent block (`SetNetworkText`, the Check and the next Upload would find nothing; seen on a real project).
-   A block the Writer reports as "still inconsistent after the compile" counts as failed. When `CompileBlock` fails and
-   the PLC of the newest export has **no F-blocks**, `CompileSoftware {softwarePath}` follows (D20b; it fails, too, when
-   its "still inconsistent" warning names the block — Openness V21 has no rebuild all). With F-blocks the editor never
-   compiles the whole software — it would compile the safety program, which stays with the operator.
+   A block the Writer reports as "still inconsistent after the compile" counts as failed (the structured count
+   `meta.stillInconsistent` / the list `stillInconsistent` first, the message only when they are missing — M3). When
+   `CompileBlock` fails, **`CompileBlock {path: "Group"}` of its block group** follows (D23 / P1: a block that compiles only
+   together with the blocks of its group, e.g. an FB whose instance a GRAPH FB of the same group uses) — only when the
+   newest export has **no F-block in that group** (subgroups included; unknown = F) and never with `allowFailsafe` (the
+   Writer refuses a group with an F-block, too); step `CompileBlock (group <Group>)`. When that fails as well and the PLC
+   of the newest export has **no F-blocks**, `CompileSoftware {softwarePath}` follows (D20b; it fails, too, when its "still
+   inconsistent" warning names the block — Openness V21 has no rebuild all). With F-blocks the editor never compiles the
+   whole software — it would compile the safety program, which stays with the operator.
+
+**Before the first write** (P15) steps 2–5 (or their SimaticML counterparts) run for **every block** of the Upload; only
+then `SaveProject` and the first import. A block that cannot be prepared — TIA exports it only after a compile and it
+does not compile (block, its group, `CompileSoftware` as above), the network changed in TIA since the proposal, a
+repeated MLC id, an absolute DB access on the documents way, what SimaticML refuses without a documents fallback — refuses
+the whole Upload with **409** "Upload refused before any write — NOTHING WAS WRITTEN. <block> cannot be written: …"; nothing
+is recorded on the edits (the compile of an inconsistent block before its export is the only thing that may have run).
+With compile (the default) a block after the first import is exported and prepared **again** right before its import (an
+earlier import may change its calls or consistency, P2 24. 11.); without compile (D12) the exports taken before the first
+import are the ones imported (P2 27. 11.: after the import of the first block TIA no longer exports the blocks that use
+it), and a block after the first import goes without `expectedContentHash` (the Writer's check would refuse a block that
+is inconsistent now).
 
 Several edits of one block (a group) are applied to **one** export of the block and imported and compiled **once** (P2:
 interface → new networks → changes; the blocks in the order of their first member, so a block with an interface edit
@@ -505,14 +527,27 @@ found by its export number shifted by the new networks inserted above it. Only t
 **After a failure past the first import** (E8 / D10b): first `GetPortals` — when the Writer died or the TIA Portal
 instance is gone, the result starts with **"TIA PORTAL MAY HAVE CRASHED"** and nothing is restored (D4). Otherwise every
 block already imported gets its export from before the write back (`Restore: ImportFromDocuments` with the exported
-documents, or `Restore: ImportXmlBlock`) and is compiled as above (`Restore: CompileBlock` → `Restore: CompileSoftware`).
+documents, or `Restore: ImportXmlBlock`) and is compiled as above (`Restore: CompileBlock` → `Restore: CompileBlock (group
+…)` → `Restore: CompileSoftware`).
 A block that cannot be restored or does not compile afterwards → the message starts with **"BLOCK INCONSISTENT: <blocks>
 — DO NOT SAVE THE PROJECT; run Rebuild all in TIA"** (or close TIA without saving: the project was saved right before the
 import). The edits stay Approved. Both cases mark the project **unsafe to save** (`unsafe_to_save` in `state.json`,
 `tia_unsafe` in `GET /api/edits/<id>`): every further Upload is refused with 409 (checked again under the Upload lock) until
 the operator confirms that TIA was fixed — UI *TIA is fixed — allow Uploads* in the TIA settings, `POST
 /api/state/tia/fixed?project=` (saving the TIA settings does not confirm it) — otherwise the next Upload's SaveProject
-would save the broken block.
+would save the broken block. The marked blocks are kept as `unsafe_blocks`. **P3:** an Upload refused by the mark first
+checks those blocks in TIA (`ResolveObjectPath` + `GetBlockInfo` `isConsistent`, read only, skipped while another
+Upload / Check holds the lock) and adds "CHECKED IN TIA NOW: the marked block(s) … are consistent" (or "still
+INCONSISTENT: …" / "not known: …") to the 409; the result is kept as `unsafe_check` (`tia_unsafe_check {time, blocks}` in
+`GET /api/edits/<id>`, shown next to *TIA is fixed* in the UI) and goes into the `unsafe_fixed` entry of the
+confirmation as `check`. The editor never clears the mark by itself — consistent blocks do not prove that nothing broken
+is left unsaved in TIA; the operator confirms. The HMI Upload checks the mark again under the Upload lock, too (M4).
+
+**Every failed Upload says what is in TIA now** (D22), at the start of the message (after "TIA PORTAL MAY HAVE CRASHED …"
+or "BLOCK INCONSISTENT …" when one of those applies): **`NOTHING WAS WRITTEN.`** (no import happened), **`NOTHING REMAINS
+WRITTEN: <blocks> imported, then restored from the export before the write.`**, or **`WRITTEN PARTIALLY: <block>
+(<edit ids>) — not back as before in TIA (changed or inconsistent); restored: <blocks>.`**. HMI members of a group whose
+PLC part stopped get "NOTHING WAS WRITTEN for this member" in `results`.
 
 **Upload without compile** (D12) — body `{"compile": false}` on `/api/edits/<id>/upload` or `/api/groups/<id>/upload`
 (UI *Upload without compile*): for blocks whose `CompileBlock` fails after any re-import. Always through SimaticML (the
@@ -553,8 +588,9 @@ OR, and for every Upload when the TIA settings have `"upload": "xml"` (UI *Uploa
 goes this way as a whole when any member needs it. `GET /api/edits/<id>` shows `upload_via: "SimaticML (<reason>)"`.
 Steps, one import per block (a group: interface → new networks → changes, applied to one export):
 1. `GetPortals` → `Connect` → `ResolveObjectPath` (unless `tia.groupPath`), as above,
-2. `ExportXmlBlock {softwarePath, blockPath, exportPath, preservePath: false}` (no file: `CompileBlock` and export
-   again); the returned `contentHash` is kept,
+2. `ExportXmlBlock {softwarePath, blockPath, exportPath, preservePath: false}` (refused as inconsistent or no file: the
+   block is compiled as in step 8 above and exported again; when it still does not export, the Upload is refused — no
+   fallback to documents, which would not export it either); the returned `contentHash` is kept,
 3. *Edit the SimaticML* (`simaticml.py`): interface members go into the `Interface/v5` sections (comment and start
    value; a duplicate name or a missing section stops), a new network becomes a new `SW.Blocks.CompileUnit` after
    network *n* (its `after_title` must still match), a changed network gets a new `FlgNet` v5 only when its logic

@@ -201,12 +201,12 @@ class TestRoute(unittest.TestCase):
         with open(os.path.join(CONVEYOR, 'FB_Conveyor.s7res'), encoding='utf-8-sig') as f, \
                 open(os.path.join(self.tia, 'Conveyor', 'FB_Conveyor.s7res'), 'w', encoding='utf-8') as g:
             g.write(f.read().rstrip('\n') + '\n  - id: MLC_2\n    en-US: Motor latch\n')
-        s, r = self.req('POST', '/api/edits/%s/upload' % uid)
-        self.assertEqual((r['ok'], r['edit']['state']), (False, 'Approved'), r)
-        self.assertIn('repeats the MLC id(s) MLC_2', r['message'])
-        self.assertIn('through SimaticML', r['message'])
+        s, r = self.req('POST', '/api/edits/%s/upload' % uid)            # P15: refused before any write
+        self.assertEqual((s, self.req('GET', '/api/edits/' + uid)[1]['edit']['state']), (409, 'Approved'), r)
+        self.assertIn('repeats the MLC id(s) MLC_2', r['error'])
+        self.assertIn('through SimaticML', r['error'])
         self.assertNotIn('ImportFromDocuments', [x['tool'] for x in self.calls()])
-        self.assertNotIn('BLOCK INCONSISTENT', r['message'])
+        self.assertNotIn('SaveProject', [x['tool'] for x in self.calls()])
 
 
 class TestNewNetworksInOneBlock(unittest.TestCase):
