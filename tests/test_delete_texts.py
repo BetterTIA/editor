@@ -190,5 +190,23 @@ class TestDeleteAndTexts(unittest.TestCase):
         self.assertTrue(any(w.startswith('Parallel branch deleted') or 'parallel branch' in w for w in x['warnings']), x['warnings'])
 
 
+
+class TestMemberUse(unittest.TestCase):
+    def test_a_pending_network_edit_frees_the_member(self):
+        """D26 / P12: a member is deletable once a pending edit of its only network no longer uses it; another stays refused."""
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        net = server.api_network(SAMPLES, PROJECT, 'FB_Conveyor', 5)
+        after = {'elements': copy.deepcopy(net['elements']), 'rungs': copy.deepcopy(net['rungs'])}
+        after['elements'][1]['in1'] = '#Startup_Time'
+        body = {'project': PROJECT, 'round': 'K17', 'block': 'FB_Conveyor'}
+        server.api_edit_create(SAMPLES, data, dict(body, nw=5, after=after))
+        m = server.api_edit_create(SAMPLES, data, dict(body, kind='delete_member', names=['Speed']))
+        self.assertEqual(m['section'], 'Input')
+        with self.assertRaises(server.state.StateError) as e:
+            server.api_edit_create(SAMPLES, data, dict(body, kind='delete_member', names=['Moving']))
+        self.assertIn('#Moving in NW 5', str(e.exception))
+
+
 if __name__ == '__main__':
     unittest.main()
