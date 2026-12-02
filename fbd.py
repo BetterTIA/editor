@@ -20,7 +20,7 @@ import hashlib
 import re
 
 import s7dcl
-from diff import _j, canonical_names, comparable
+from diff import _j, canonical_names, comparable, operand
 from layout import CHAR_W, _tw
 
 LOGIC = {'A': 'and', 'O': 'or', 'X': 'xor'}
@@ -509,16 +509,16 @@ COMMUTATIVE = {'and', 'or', 'xor'}
 def _content(p, source):
     """Box content without id; input = [pin, neg, operand | source(signal)]; for &/>=1/x without pin and sorted;
     empty call pins are ignored."""
-    d = {k: p[k].strip() for k in ('operand', 'name', 'instance', 'template') if isinstance(p.get(k), str) and p[k].strip()}
+    d = {k: operand(p[k]) for k in ('operand', 'name', 'instance', 'template') if isinstance(p.get(k), str) and p[k].strip()}
     d['type'] = p['type']
     inp = []
     for v in p['inputs']:
-        x = source(v['signal']) if v.get('signal') else v['operand'].strip()
+        x = source(v['signal']) if v.get('signal') else operand(v['operand'])
         if p['type'] in ('call', 'instruction') and x == '':
             continue
         inp.append([bool(v.get('neg')), x] if p['type'] in COMMUTATIVE else [v['pin'], bool(v.get('neg')), x])
     d['inputs'] = sorted(inp, key=_j) if p['type'] in COMMUTATIVE else inp
-    d['outputs'] = [[v['pin'], bool(v.get('neg')), v['operand'].strip()] for v in p.get('outputs', []) if v['operand'].strip()]
+    d['outputs'] = [[v['pin'], bool(v.get('neg')), operand(v['operand'])] for v in p.get('outputs', []) if v['operand'].strip()]
     return d
 
 

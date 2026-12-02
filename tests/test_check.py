@@ -9,12 +9,16 @@ import shutil
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from tests.common import SAMPLES, PROJECT, TS0, TS1
 import check
 import model
 import diff
+import fbd
+import mcp_server
 import server
+import state
 
 EXTRA = os.path.join('PLC_1', 'Blocks', 'Conveyor')
 
@@ -55,6 +59,35 @@ class TestContentMatch(unittest.TestCase):
         ch = model.validate(m)
         self.assertEqual([c['id'] for c in ch], ['p5', 'p6'])                # both bypassed branches
         self.assertTrue(all('Branch without an element in the main path' in c['error'] for c in ch))
+
+    def test_rung_order(self):
+        """D24: the order of the rungs counts only in the ordered comparison (the export check)."""
+        a = self.nw(7)
+        b = json.loads(json.dumps(a))
+        b['rungs'] = b['rungs'][3:] + b['rungs'][:3]                       # the last rung drawn (and run) first
+        self.assertEqual(diff.content_match(a, b), (True, []))
+        match, r = diff.content_match(a, b, ordered=True)
+        self.assertFalse(match)
+        self.assertIn('the order of the rungs / branches differs', r[0])
+        self.assertEqual(diff.content_match(a, json.loads(json.dumps(a)), ordered=True), (True, []))
+        c = json.loads(json.dumps(self.nw(2)))
+        c['rungs'][1:] = c['rungs'][:0:-1]                                  # OR branches swapped
+        self.assertFalse(diff.content_match(self.nw(2), c, ordered=True)[0])
+
+    def test_member_quotes(self):
+        """P10: `."T"` and `.T` are the same member; a name that needs its quotes keeps them."""
+        a, b = self.nw(1), json.loads(json.dumps(self.nw(1)))
+        a['elements'][0]['operand'], b['elements'][0]['operand'] = '"DB_Seq".Step3."T"', '"DB_Seq".Step3.T'
+        self.assertEqual(diff.content_match(a, b, ordered=True), (True, []))
+        b['elements'][0]['operand'] = '"DB_Seq".Step3.U'
+        self.assertFalse(diff.content_match(a, b)[0])
+        self.assertEqual(diff.operand(' #"Step"."1Abs".x '), '#Step."1Abs".x')
+        _, f = server._load(SAMPLES, PROJECT, 'FB_Safety', TS0)
+        f = f['networks'][0]
+        g = json.loads(json.dumps(f))
+        v = next(v for p in g['elements'] for v in p['inputs'] if v['operand'].startswith('#'))
+        v['operand'] = '#"%s"' % v['operand'][1:]
+        self.assertEqual(fbd.content_match(f, g), (True, []))
 
 
 class TestExportCheck(unittest.TestCase):
@@ -143,6 +176,33 @@ class TestExportCheck(unittest.TestCase):
         # errors: nonexistent export / edit -> exit 2
         self.assertEqual(self.cli('--edit', uid, '--export-ts', '20991231-000000')[0], 2)
         self.assertEqual(self.cli('--edit', 'U999')[0], 2)
+
+    def test_rung_order_not_written(self):
+        """D24: an edit that only moves a rung, the export still has the old order (the Upload writes no reorder) -> MISMATCH."""
+        _, net = self.req('GET', '/api/network?project=%s&block=FB_Conveyor&nw=7' % PROJECT)
+        s, u = self.req('POST', '/api/edits', {'project': PROJECT, 'block': 'FB_Conveyor', 'nw': 7, 'after': {
+            'elements': net['elements'], 'rungs': net['rungs'][3:] + net['rungs'][:3]}})
+        for st in ('Approved', 'Signed'):
+            self.req('POST', '/api/edits/%s/state' % u['id'], {'state': st})
+        s, k = self.req('POST', '/api/edits/%s/check-export' % u['id'], {})
+        self.assertEqual((s, k['match'], k['edit']['state']), (200, False, 'Signed'))
+        self.assertIn('the order of the rungs / branches differs', k['note'])
+
+    def test_group_check_parses_and_saves_once(self):
+        """D25: a group check (MCP run_check group) parses each block export once and records every check with one save."""
+        ids = [self.req('POST', '/api/edits', {'project': PROJECT, 'block': 'FB_Conveyor', 'nw': n, 'after': {
+            'elements': net['elements'], 'rungs': net['rungs']}})[1]['id']
+            for n in (1, 2, 3, 7) for net in [self.req('GET', '/api/network?project=%s&block=FB_Conveyor&nw=%d' % (PROJECT, n))[1]]]
+        gid = server.api_group_create(self.data, {'edit_ids': ids, 'name': 'four'})['id']
+        for st in ('Approved', 'Signed'):
+            self.req('POST', '/api/groups/%s/state' % gid, {'state': st})
+        with mock.patch('server._load', wraps=server._load) as load, mock.patch('state.save', wraps=state.save) as save:
+            r = json.loads(mcp_server.call_tool(mcp_server.Editor(self.url), 'run_check', {'group': gid})['content'][0]['text'])
+        self.assertEqual((r['match'], len(r['results'])), (True, 4))
+        self.assertEqual((load.call_count, save.call_count), (1, 1))
+        _, g = self.req('GET', '/api/groups/%s' % gid)
+        self.assertEqual({m['state'] for m in g['members']}, {'Checked'})
+        self.assertTrue(mcp_server.call_tool(mcp_server.Editor(self.url), 'run_check', {})['isError'])
 
 
 if __name__ == '__main__':

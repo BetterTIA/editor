@@ -798,15 +798,27 @@ def api_add_check(data, body, advance=False):
     state machine allows only after a matching check; any other state stays."""
     if not isinstance(body, dict) or not isinstance(body.get('match'), bool):
         raise state.StateError('check: {edit_id, match: true|false, export_ts, note}', 400)
+    return _record_checks(data, [body], advance)[0]
+
+
+def _record_checks(data, bodies, advance):
+    """The checks (valid bodies) recorded with one save per project (D25: saving the state is most of a check's time)."""
+    loaded, res = {}, []
     with state.LOCK:
-        project, s, u = state.find(data, str(body.get('edit_id', '')))
-        u.setdefault('checks', []).append({
-            'time': state.now(), 'match': body['match'], 'export_ts': str(body.get('export_ts') or ''),
-            'note': str(body.get('note') or '')})
-        if advance and body['match'] and u['state'] == 'Signed':
-            state.change_state(u, 'Checked', body.get('by') or 'export check')
-        state.save(data, project, s)
-    return u
+        for body in bodies:
+            uid = str(body.get('edit_id', ''))
+            project, s, u = next(((p, s, x) for p, s in loaded.items() for x in s['edits'] if x['id'] == uid), None) or \
+                state.find(data, uid)
+            loaded[project] = s
+            u.setdefault('checks', []).append({
+                'time': state.now(), 'match': body['match'], 'export_ts': str(body.get('export_ts') or ''),
+                'note': str(body.get('note') or '')})
+            if advance and body['match'] and u['state'] == 'Signed':
+                state.change_state(u, 'Checked', body.get('by') or 'export check')
+            res.append(u)
+        for project, s in loaded.items():
+            state.save(data, project, s)
+    return res
 
 
 def _diff_drawing(before, after, width=0):
@@ -1031,9 +1043,10 @@ def _check_interface(root, data, uid, u, body):
     return {'match': match, 'export_ts': t, 'nw_export': None, 'note': note, 'diffs': diffs, 'edit': u}
 
 
-def api_check_export(root, data, uid, body):
+def api_check_export(root, data, uid, body, batch=None):
     """Compare the change's network in the export (newest / given) with the "after" model by content
-    and record the result as a check (POST /api/check). The network is found by title, then by number."""
+    and record the result as a check (POST /api/check). The network is found by title, then by number.
+    batch (D25, a group): {'blocks': {}, 'checks': []} — each block export parsed once, the check left for one save."""
     if not isinstance(body, dict):
         raise state.StateError('the body must be a JSON object', 400)
     _, _, u = state.find(data, uid)
@@ -1041,7 +1054,11 @@ def api_check_export(root, data, uid, body):
         return _check_interface(root, data, uid, u, body)
     if u.get('kind') == 'hmi_screen':
         return _check_hmi(root, data, uid, u, body)
-    t, b = _load(root, u['project'], u['block'], str(body['export_ts']) if body.get('export_ts') else None)
+    key = (root, u['project'], u['block'], str(body['export_ts']) if body.get('export_ts') else None)
+    blocks = batch['blocks'] if batch is not None else {}     # the export check only reads the parsed block
+    if key not in blocks:
+        blocks[key] = _load(*key)
+    t, b = blocks[key]
     n, cand = _find_network(b['networks'], u)
     notes, new, language = [], u.get('kind') == 'new_network', 'FBD' if fbd.is_fbd(u['after']) else 'LAD'
     if new and n:                                     # a new network is found only by its title; its number is a note
@@ -1060,7 +1077,8 @@ def api_check_export(root, data, uid, body):
         match, diffs = False, ['NW %d in the export is %s' % (n['nw'], 'in %s' % (n['language'] or '?') if n['language'] != language
                                                               else 'unreadable (%s)' % n.get('error'))]
     else:
-        match, diffs = _matcher(u['after'])(u['after'], n)
+        match, diffs = (fbd.content_match(u['after'], n) if language == 'FBD'
+                        else diff.content_match(u['after'], n, ordered=True))     # D24: a rung order TIA did not take
     if n is not None:
         for k, have, what in (('title_after', n['title'], 'title'), ('comment_after', n.get('comment') or '', 'comment')):
             if k in u and _lines(have) != _lines(u[k]):
@@ -1069,7 +1087,11 @@ def api_check_export(root, data, uid, body):
     if t == u['before'].get('export_ts'):
         notes.append('note: the export is the same as before the change')
     note = ('export = proposal' if match else 'MISMATCH: %s' % '; '.join(diffs)) + ''.join(' · ' + x for x in notes)
-    u = api_add_check(data, {'edit_id': uid, 'match': match, 'export_ts': t, 'note': note, 'by': body.get('by')}, advance=True)
+    check = {'edit_id': uid, 'match': match, 'export_ts': t, 'note': note, 'by': body.get('by')}
+    if batch is None:
+        u = api_add_check(data, check, advance=True)
+    else:
+        batch['checks'].append(check)
     return {'match': match, 'export_ts': t, 'nw_export': n['nw'] if n else None, 'note': note,
             'diffs': diffs, 'edit': u}
 
@@ -1093,8 +1115,7 @@ def _matcher(m):
 
 
 def _write_text(file, bom, text):
-    with open(file, 'wb') as f:
-        f.write((b'\xef\xbb\xbf' if bom else b'') + text.encode('utf-8'))
+    simaticml.write(file, text, bom)                  # P4: binary, the export's own line ends (documents and SimaticML)
 
 
 def _lines(t):
@@ -2941,10 +2962,11 @@ def api_group_procedure(data, gid, root=None):
 def api_group_check(root_of, data, gid):
     """Export check of every member (newest export of each block) -> {match: all matched, results}."""
     _, _, members = _group_members(data, gid)
-    res = []
+    res, batch = [], {'blocks': {}, 'checks': []}
     for u in members:
-        k = api_check_export(root_of(u['id']), data, u['id'], {})
+        k = api_check_export(root_of(u['id']), data, u['id'], {}, batch)
         res.append({'edit': u['id'], 'match': k['match'], 'export_ts': k['export_ts'], 'note': k['note']})
+    _record_checks(data, batch['checks'], True)
     return {'group': gid, 'match': all(x['match'] for x in res), 'results': res, 'view': api_group(data, gid)}
 
 

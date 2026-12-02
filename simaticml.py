@@ -86,6 +86,11 @@ def _split(s, sep='.'):
     return out + [cur]
 
 
+# a hardware identifier ("Device~Module", e.g. LADDR of a drive) is a system constant: <Access Scope="GlobalConstant">
+# shortcut: only names with `~` are known as constants; a user constant of a tag table reads like a tag (add when one is met)
+HW_CONSTANT = re.compile(r'"[^"]*~[^"]*"')
+
+
 def _constant(text, hint):
     """-> (scope, Constant children) or None when the text is not a constant."""
     t = text.strip()
@@ -137,6 +142,8 @@ def _symbol(x, what):
 def access(uid, text, hint=None):
     """Operand text -> <Access> node (LocalVariable, GlobalVariable, LiteralConstant, TypedConstant)."""
     t = (text or '').strip()
+    if HW_CONSTANT.fullmatch(t):                       # P7: TIA exports it as a constant, not as a tag
+        return ('Access', [('Scope', 'GlobalConstant'), ('UId', uid)], [('Constant', [('Name', t[1:-1])], None)])
     k = _constant(t, hint)
     if k:
         return ('Access', [('Scope', k[0]), ('UId', uid)], [('Constant', [], k[1])])
@@ -898,6 +905,14 @@ def edit_block(text, edits, find_network, call_params=None):
             check_flgnet(n['flgnet'])
     _doc(text)                                                # well-formed
     return text, notes
+
+
+def write(path, text, bom=True):
+    """P4: the text of an edited export (edit_block) into a file byte for byte. Text mode would turn its `\\r\\n` into
+    `\\r\\r\\n` on Windows and every multi-line comment of the block would get empty lines after the import; TIA's exports
+    carry a BOM."""
+    with open(path, 'wb') as f:
+        f.write((b'\xef\xbb\xbf' if bom else b'') + text.encode('utf-8'))
 
 
 def _short(c):

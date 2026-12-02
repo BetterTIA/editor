@@ -241,6 +241,8 @@ def change_state(u, new_value, by, reason=None, version=None):
                              'reason: what a person checked in TIA, e.g. {"state": "Checked", "reason": "texts checked on '
                              'the screen, the MISMATCH is the line break"}')
     h = {'state': new_value, 'time': now(), 'by': by or 'user'}
+    if new_value == 'Signed' and reason:              # M1: a write outside the editor's Upload, as the AI described it
+        h['reason'] = reason
     if new_value == 'Checked' and reason and u['state'] == 'Signed':     # D20c: a manual check, also over a false MISMATCH
         h['reason'] = 'checked by hand: ' + reason
         u.setdefault('checks', []).append({'time': h['time'], 'match': True, 'export_ts': '', 'by': h['by'],

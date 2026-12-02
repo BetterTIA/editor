@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Export check and the SimaticML generator (round 16)
+- The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does
+  not write, is a MISMATCH instead of a false Checked (D24). Member quotes are normalised: `."T"` = `.T` (P10).
+- A group check parses each block export once and records the checks with one save (D25); MCP `run_check {group}`.
+- A hardware identifier on a call pin (`LADDR := "Device~Module"`) is written and compared as TIA's `GlobalConstant`,
+  so the Upload no longer refuses an unchanged drive call as "changed in the project" (P7).
+- `simaticml.write(path, text, bom)`: the one way to write an edited export, byte for byte (P4: text mode made `\r\r\n`).
+- MCP `set_state` refuses Approved (a person approves in the editor) and Signed without a reason; the reason of Signed is
+  kept in the history (M1).
+
 - HMI Upload deletes and creates screen items and sets new dynamizations, visibility and fonts (`DeleteHmiScreenItems`, `CreateHmiScreenItems`, `SetHmiItemDynamization`, `SetHmiDynamizationTag`, `SetHmiItemAttribute`); every Writer call runs as a dry run before the first write, and in a group the HMI dry runs run before the PLC part writes anything. Still by hand: a new screen, a changed type, a removed binding, color or font (D5); a dry run that warns of a tag that is no HMI tag refuses too, and a batch call that skipped an item counts as written.
 ### Upload route and the documents way (round 11)
 - Upload goes through SimaticML by default whenever it writes every member: a documents import re-reads every network of

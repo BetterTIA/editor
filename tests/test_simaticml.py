@@ -454,6 +454,36 @@ class TestFlowOrder(unittest.TestCase):
         # the before-check ignores open pins: the export with OpenCons = the proposal's model
         self.assertEqual(simaticml.graph(VALVE_XML), simaticml.graph(simaticml.flgnet(m, valve_params)))
 
+    def test_hardware_constant_on_a_call_pin(self):
+        """P7: a hardware identifier (LADDR := "Axis~Telegram") is a GlobalConstant in TIA's export, not a tag: the
+        before-check of an unchanged call network and the write agree with the export."""
+        self.assertEqual(simaticml._xml(simaticml.access('21', '"Axis_X~Telegram_1"'), ''),
+                         '<Access Scope="GlobalConstant" UId="21">\n  <Constant Name="Axis_X~Telegram_1" />\n</Access>')
+        self.assertEqual(simaticml.access('21', '"Axis_X".Telegram')[1][0], ('Scope', 'GlobalVariable'))   # a tag stays a tag
+        call = valve_call(inputs=[{'pin': 'iMode', 'operand': '"Axis_X~Telegram_1"'}, {'pin': 'bEnable', 'operand': 'true'},
+                                  {'pin': 'HMI', 'operand': '"HMI_DB".Station.Valve'}])
+        tia = VALVE_XML.replace('<Access Scope="LocalVariable" UId="21">\n      <Symbol>\n        <Component Name="iMode" />\n'
+                                '      </Symbol>\n    </Access>',
+                                '<Access Scope="GlobalConstant" UId="21">\n      <Constant Name="Axis_X~Telegram_1" />\n'
+                                '    </Access>')
+        self.assertIn('GlobalConstant', tia)
+        self.assertEqual(simaticml.flgnet(lad(call), valve_params), tia)                  # byte for byte the export's shape
+        self.assertEqual(simaticml.graph(simaticml.flgnet(lad(call), valve_params)), simaticml.graph(tia))
+
+    def test_write_keeps_the_line_ends(self):
+        """P4: the edited export is written byte for byte (text mode would make \\r\\n -> \\r\\r\\n on Windows)."""
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, 'FB.xml')
+            simaticml.write(p, '<a>\r\n  <b>line 1\r\nline 2</b>\r\n</a>')
+            with open(p, 'rb') as f:
+                self.assertEqual(f.read(), b'\xef\xbb\xbf<a>\r\n  <b>line 1\r\nline 2</b>\r\n</a>')
+            simaticml.write(p, 'x\n', bom=False)
+            with open(p, 'rb') as f:
+                self.assertEqual(f.read(), b'x\n')
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_call_beside_a_parallel_branch(self):
         """D2: (A ∥ B ∧ C) → coil and an FB call on its own rung in the same network."""
         m = {'elements': [contact('a', '#A'), contact('b', '#B'), contact('c', '#C'), coil('q', '#Q'), valve_call()],

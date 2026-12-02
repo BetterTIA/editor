@@ -94,10 +94,19 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual((c['match'], c['export_ts'], c['state']), (True, TS1, 'Proposal'))
         self.assertEqual(len(self.call(k, 'list_blocks', project=PROJECT, export_ts=TS1)['blocks']), 1)
         # set_state keeps the editor's rules; a matching run_check moves Signed to Checked by itself
-        self.assertTrue(k.call_raw('set_state', {'id': uid, 'state': 'Signed'}).get('isError'))             # one step only
+        r = k.call_raw('set_state', {'id': uid, 'state': 'Signed', 'reason': 'written by the Writer'})
+        self.assertIn('one step', r['content'][0]['text'])                                                    # one step only
         self.assertTrue(k.call_raw('set_state', {'id': uid, 'group': 'G001', 'state': 'Approved'}).get('isError'))
-        self.assertEqual(self.call(k, 'set_state', id=uid, state='Approved')['state'], 'Approved')
-        self.assertEqual(self.call(k, 'set_state', id=uid, state='Signed', by='Honza')['state'], 'Signed')
+        # M1: Approved is a person's step (UI / REST), never the AI's; Signed through the tool only with a reason
+        r = k.call_raw('set_state', {'id': uid, 'state': 'Approved', 'by': 'Honza'})
+        self.assertIn('never set by the AI', r['content'][0]['text'])
+        server.api_edit_state(self.data, uid, {'state': 'Approved', 'by': 'Honza'})          # the person in the editor
+        r = k.call_raw('set_state', {'id': uid, 'state': 'Signed', 'by': 'Honza'})
+        self.assertIn('pass reason', r['content'][0]['text'])
+        self.assertEqual(self.call(k, 'set_state', id=uid, state='Signed', reason='written by the Writer: ImportXmlBlock')['state'],
+                         'Signed')
+        self.assertEqual(self.call(k, 'get_edit', id=uid)['edit']['history'][-1]['reason'], 'written by the Writer: ImportXmlBlock')
+        self.assertTrue(k.call_raw('set_state', {'id': uid, 'state': 'Approved'}).get('isError'))           # nor a step back
         c = self.call(k, 'run_check', id=uid)
         self.assertEqual((c['match'], c['state']), (True, 'Checked'))
         self.assertTrue(k.call_raw('set_state', {'id': uid, 'state': 'Uploaded'}).get('isError'))           # no version yet

@@ -1,6 +1,7 @@
 """Network model difference before / after: elements are paired by id, deleted elements become ghosts in the merged model."""
 import copy
 import json
+import re
 
 import layout
 
@@ -120,6 +121,15 @@ def merge(before, after, deleted):
 
 # ---------- M4: match by content (export after writing vs. proposal) ----------
 
+MEMBER_QUOTES = re.compile(r'([.#])"([^\W\d]\w*)"')
+
+
+def operand(text):
+    """Operand text for a comparison: quotes a member (or a #local) does not need dropped — `"DB".Step."T"` = `"DB".Step.T`
+    (P10: TIA and a proposal write the same operand both ways)."""
+    return MEMBER_QUOTES.sub(r'\1\2', text.strip())
+
+
 def _norm(p):
     """Element content without id and derived fields; empty values dropped, operand wire#wN -> 'wire#' (node names differ)."""
     q = {}
@@ -127,10 +137,10 @@ def _norm(p):
         if k in ('id', 'call', 'power'):
             continue
         if k in ('inputs', 'outputs'):
-            v = [[x['pin'], 'wire#' if x['operand'].startswith('wire#') else x['operand'].strip()]
+            v = [[x['pin'], 'wire#' if x['operand'].startswith('wire#') else operand(x['operand'])]
                  for x in v if x['operand'].strip()]
         elif isinstance(v, str):
-            v = v.strip()
+            v = operand(v)
         if v not in ('', None, []):
             q[k] = v
     return q
@@ -176,9 +186,9 @@ def comparable(a, b):
     return dict(a, elements=drop(ea, hb)), dict(b, elements=drop(eb, ha))
 
 
-def canon(model):
-    """Network topology as a tree of series (S) / closed branches (P) / output branches (PO) with element content;
-    branch order does not matter, nor do ids or node names. None = cannot be laid out."""
+def canon(model, ordered=False):
+    """Network topology as a tree of series (S) / closed branches (P) / output branches (PO) with element content; ids and
+    node names do not matter, branch order only when ordered (top to bottom, as drawn). None = cannot be laid out."""
     P = {p['id']: p for p in model['elements']}
     try:
         tree_root, feeds = layout.tree(model['rungs'], model['elements'])
@@ -199,7 +209,8 @@ def canon(model):
             for d in (k(x) for x in t['children']):
                 flat += d['S'] if list(d) == ['S'] else [d]
             return flat[0] if len(flat) == 1 else {'S': flat}
-        return {t['k']: sorted((k(v) for v in t['branches']), key=_j)}
+        branches = [k(v) for v in t['branches']]
+        return {t['k']: branches if ordered else sorted(branches, key=_j)}
     return k(tree_root)
 
 
@@ -211,8 +222,9 @@ def _description(p):
     return '%s %s' % (p['type'], p.get('operand') or '…')
 
 
-def content_match(proposal, export):
-    """-> (match, [readable differences]) — elements by content (type + operand/pins) and the series/branch topology."""
+def content_match(proposal, export, ordered=False):
+    """-> (match, [readable differences]) — elements by content (type + operand/pins) and the series/branch topology;
+    ordered: also the order of the rungs / branches (D24, the export check: TIA runs a network's rungs top to bottom)."""
     proposal, export = comparable(proposal, export)
     a = {}
     for p in proposal['elements']:
@@ -249,6 +261,9 @@ def content_match(proposal, export):
                 res.append('the wiring cannot be laid out and the rungs differ')
         elif _j(ka) != _j(kb):
             res.append('elements match, but the wiring differs (series / branches)')
+        elif ordered and _j(canon(proposal, True)) != _j(canon(export, True)):
+            res.append('elements and wiring match, but the order of the rungs / branches differs (an Upload does not write '
+                       'a change of the order alone — make it by hand in TIA or as a separate network)')
     return not res, res
 
 

@@ -10,8 +10,8 @@ On `initialize` it registers the client on the editor (POST /api/ai/clients, the
 when stdin closes. No state of its own: everything goes through the editor's HTTP API.
 
 Approving a change and writing it into the PLC project (Upload) are human steps in the editor's UI and are not tools.
-`set_state` moves an edit or a group one step along the chain on a person's instruction; a match of `run_check` moves a
-Signed edit to Checked by itself.
+`set_state` moves an edit or a group one step along the chain on a person's instruction (never to Approved; to Signed only
+with a reason, after a write outside the editor's Upload); a match of `run_check` moves a Signed edit to Checked by itself.
 """
 import argparse
 import base64
@@ -173,6 +173,11 @@ def get_group(e, a):
 
 
 def run_check(e, a):
+    if bool(a.get('id')) == bool(a.get('group')):
+        raise ToolError('give exactly one of id (an edit) or group')
+    if a.get('group'):                                        # D25: each block export parsed once, the checks saved once
+        r = e.req('POST', '/api/groups/%s/check-export' % q(a['group']), {})
+        return {'match': r['match'], 'results': r['results']}
     r = e.req('POST', '/api/edits/%s/check-export' % q(a['id']), {'export_ts': a['export_ts']} if a.get('export_ts') else {})
     return {k: r.get(k) for k in ('match', 'export_ts', 'nw_export', 'note', 'diffs')} | {'state': r['edit']['state']}
 
@@ -180,7 +185,14 @@ def run_check(e, a):
 def set_state(e, a, client=None):
     if bool(a.get('id')) == bool(a.get('group')):
         raise ToolError('give exactly one of id (an edit) or group')
-    body = {k: a[k] for k in ('state', 'by', 'reason', 'version') if a.get(k)}
+    if a.get('state') == 'Approved':                          # M1: approving is a person's step in the editor's UI
+        raise ToolError('Approved is never set by the AI: a person approves the proposal in the editor (Approve). '
+                        'Ask the person to approve it there.')
+    if a.get('state') == 'Signed' and not str(a.get('reason') or '').strip():
+        raise ToolError("Signed through set_state only after the person's approved change was written into TIA another way "
+                        "(the Writer, because the editor's Upload could not): pass reason = what was written and how. An "
+                        "Upload in the editor sets Signed by itself.")
+    body ={k: a[k] for k in ('state', 'by', 'reason', 'version') if a.get(k)}
     body.setdefault('by', (client or {}).get('name') or 'AI')
     r = e.req('POST', '/api/%s/%s/state' % (('edits', q(a['id'])) if a.get('id') else ('groups', q(a['group']))), body)
     out = {'id': a.get('id') or a['group'], 'state': r.get('state')}
@@ -371,10 +383,13 @@ TOOLS = [
               'card_title': {'type': 'string', 'description': 'title of the card'}}, ['edit_ids']), create_group),
     ('get_group', 'One group: members in order with their states, the common state, F-block note and the TIA steps of '
                   'all members (markdown).', _schema({'id': S}, ['id']), get_group),
-    ('run_check', 'Compare an export (newest or given) with the edit\'s "after" model and record the check.',
-     _schema({'id': S, 'export_ts': TS}, ['id']), run_check),
+    ('run_check', 'Compare an export (newest or given) with the edit\'s "after" model and record the check; with group '
+                  'instead of id every member against the newest export of its block (much faster than one call per edit).',
+     _schema({'id': S, 'group': S, 'export_ts': TS}), run_check),
     ('set_state', 'Move an edit (id) or a whole group (group) one step along Proposal → Approved → Signed → Checked → Uploaded → '
-                  'Tested, one step back, or to Disapproved (needs a reason). The editor keeps its transition rules (Checked '
+                  'Tested, one step back, or to Disapproved (needs a reason). Never to Approved: a person approves in the editor. '
+                  'Signed only with a reason, after the approved change was written into TIA another way than the editor\'s '
+                  'Upload (which sets Signed by itself). The editor keeps its transition rules (Checked '
                   'only after a matching run_check, which also sets Checked by itself, or with a reason = a check a person '
                   'made by hand in TIA, also over a false MISMATCH; it is recorded as a manual check). Use it only on a person\'s instruction; '
                   'Uploaded and Tested only on an explicit instruction — they say the change reached the PLC / was tested on it. '

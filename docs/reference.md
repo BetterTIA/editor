@@ -335,10 +335,17 @@ result appears under the export checks, a mismatch also at the top as a warning.
 Steps: the newest (or given) export that contains the block → the network by **title** (a moved number is recorded in
 the note, e.g. "the network moved: NW 1 → NW 2"), without a title by number → comparison with the "after" model
 **by content** (`diff.content_match`): elements without `id`, `call`, `power` and empty values (empty pins are
-ignored, `wire#wN` = `wire#`), as a multiset → readable "missing in the export / extra in the export / different
-operand / different pins"; when the elements match, the topology is compared (series / branch tree from
-`layout.tree`, branch order does not matter) → "the wiring differs". When the export is the same as "before", the
-note says so.
+ignored, `wire#wN` = `wire#`, quotes a member does not need are dropped — `"DB".Step."T"` = `"DB".Step.T`, P10), as a
+multiset → readable "missing in the export / extra in the export / different operand / different pins"; when the
+elements match, the topology is compared (series / branch tree from `layout.tree`) → "the wiring differs", and then the
+**order** of the rungs and branches, top to bottom as drawn (D24: TIA runs a network's rungs in that order; an Upload
+writes no change of the order alone, so a reorder that is not in TIA must not pass) → "the order of the rungs / branches
+differs" — make such a change by hand or as a separate network. The other comparisons by content (the Upload's
+"before" safeguard, compare snapshots) ignore the order. When the export is the same as "before", the note says so.
+
+A group check (`POST /api/groups/<id>/check-export`, MCP `run_check {group}`) parses each block export once and records
+all checks with one save of `state.json` (D25: the save is most of a single check's time; a synthetic group of 39 edits
+on a 160-network FB, 600 blocks, 400 snapshots, 2.4 MB state: 6.8–7.1 s → 0.9–1.1 s).
 
 Instance DBs and FC calls are resolved from the newest copy of each block up to the given export (also when the
 export is partial); `"FC"(…)` is `call: fc` with the FC name.
@@ -581,7 +588,15 @@ parallel branches (a join = `O` with `Card`), FBD &, >=1, X with negated inputs;
 MOVE, ADD/SUB/MUL/DIV, INC, IN_RANGE/OUT_RANGE, TON/TOF/TP (multi- and single-instance), FB and FC calls with
 parameters (their `CallInfo` is taken from the export, otherwise from the callee's interface; every parameter the
 proposal leaves empty gets an `OpenCon` wire, as in TIA's export — without it TIA refuses "The connection with the name
-'n' is not connected"). Operands: `#local`, `"global"`, members, array indexes, literal and typed constants.
+'n' is not connected"). Operands: `#local`, `"global"`, members, array indexes, literal and typed constants, and a
+hardware identifier (`"Device~Module"`, e.g. the `LADDR` of a drive) as `<Access Scope="GlobalConstant"><Constant
+Name="…"/>`, the way TIA exports it (P7; a user constant of a tag table reads like a tag in the documents and is not
+recognised).
+
+**Scripts that edit an export themselves** (`simaticml.edit_block`): write the result with `simaticml.write(path, text,
+bom=True)` — bytes, never `open(…, 'w')`: text mode turns the export's CR LF into CR CR LF and every multi-line network
+comment of the block gets empty lines after the import (P4). The parts need no reordering afterwards (the old session
+helper `fixflow`): `flgnet` already writes them in the order of the current flow.
 
 **Order in the FlgNet** = TIA's own export order (checked against the untouched networks of real V21 exports): the parts
 follow the current flow — depth first from the ends of the rungs (coils, boxes, in model order), each part after the
@@ -869,8 +884,8 @@ error of the editor = `isError: true` with its message):
 | `update_group` | `id`, `name?`, `card?`, `card_title?` | `POST /api/groups/<id>` → the group |
 | `list_groups` | `project?`, `card?`, `state?` | `GET /api/groups` |
 | `get_group` | `id` | the group (members, state, F note) + `procedure` (markdown of all members) + `url` |
-| `run_check` | `id`, `export_ts?` | export check (`/api/edits/<id>/check-export`) → `{match, export_ts, nw_export, note, diffs, state}` |
-| `set_state` | `id` or `group`, `state`, `by?` (default: the client name), `reason?` (Disapproved; Checked by hand), `version?` (Uploaded, e.g. `V1.4.2`) | `POST /api/edits/<id>/state` or `/api/groups/<id>/state` → `{id, state, version?}`; the transition rules of the editor apply. The AI sets it only on a person's instruction, Uploaded / Tested only on an explicit one |
+| `run_check` | `id` (`export_ts?`) or `group` | export check (`/api/edits/<id>/check-export`) → `{match, export_ts, nw_export, note, diffs, state}`; a group (`/api/groups/<id>/check-export`, newest export of each block) → `{match, results}` |
+| `set_state` | `id` or `group`, `state`, `by?` (default: the client name), `reason?` (Disapproved; Checked by hand; Signed), `version?` (Uploaded, e.g. `V1.4.2`) | `POST /api/edits/<id>/state` or `/api/groups/<id>/state` → `{id, state, version?}`; the transition rules of the editor apply. The AI sets it only on a person's instruction, Uploaded / Tested only on an explicit one. **Never Approved** (M1: a person approves in the editor; the REST API keeps it for the UI); **Signed only with a reason** — after the approved change was written into TIA another way than the editor's Upload (the Writer); the reason goes into the history |
 | `get_procedure` | `id` | the TIA steps as markdown text |
 | `tia_status` | `refresh?` | `GET /api/tia/status` (`refresh: true` = `POST /api/tia/status`, checks TIA Portal again) |
 | `take_snapshot` | `project` | starts a snapshot job → the job record (`id`, `state`…) |
@@ -889,8 +904,9 @@ elements, new ids for new ones) → `propose_edit` → fix `errors` with `update
 editor → after writing to TIA Portal and a new export, `run_check`.
 
 **Not offered on purpose:** Upload. Writing a change of a PLC program into the project is a human decision with
-consequences on a real machine; a person reviews the diff and clicks. `set_state` changes the state only on a person's
-instruction (Uploaded and Tested only on an explicit one: they say the change reached the PLC and was tested on it);
+consequences on a real machine; a person reviews the diff and clicks. Approving neither: `set_state` refuses Approved. It
+changes the state only on a person's instruction (Uploaded and Tested only on an explicit one: they say the change
+reached the PLC and was tested on it; Signed only with a reason);
 Checked comes by itself from a matching `run_check` (also the editor's own export checks) when the edit is Signed.
 
 ## Reading state and taking a screenshot (scripts, AI assistants)

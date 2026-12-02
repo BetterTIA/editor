@@ -1,7 +1,7 @@
 """Minimal MCP client over stdio (JSON-RPC 2.0, one message = one line of JSON) — stdlib only.
 
 Usage:
-    with Client(['TiaMcpServer.exe', '--allow-write'], env={...}, timeout=300) as k:
+    with Client(['BtiaWriter.exe', '--allow-write'], env={...}, timeout=300) as k:
         text = k.call('Connect', {})
 Handshake `initialize` -> notification `notifications/initialized`; `tools/call` returns `result.content[0].text`,
 `result.isError` -> MCPError. All errors (command cannot start, timeout, process exit, tool error)
