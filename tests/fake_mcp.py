@@ -430,6 +430,10 @@ def _hmi_usages(a, name):
 
 
 def tag_tool(a, nm, arg):
+    if nm in (a.fail_tag_tool, a.die_tag_tool) and arg.get('dryRun') is not True and nm not in ('GetTags', 'WhereUsed', 'GetHmiTags'):
+        if nm == a.die_tag_tool:
+            os._exit(3)                                  # the Writer goes away without an answer
+        raise ValueError('%s refused (fake --fail-tag-tool)' % nm)
     tg = plc_tags(a)
     by = {t['name'].lower(): t for t in tg}
 
@@ -800,6 +804,8 @@ def main():
     ap.add_argument('--no-safety-info', action='store_true', help='Writer: GetTags without isSafety (P14)')
     ap.add_argument('--hmi-script', help='Writer: a script line holds this HMI tag name (RenameHmiTags dry run, P14)')
     ap.add_argument('--hmi-follows', action='store_true', help='Writer: a PLC tag rename repoints the HMI tags (P14)')
+    ap.add_argument('--fail-tag-tool', help='Writer: this tag tool fails when it writes (P14)')
+    ap.add_argument('--die-tag-tool', help='Writer: the Writer exits without an answer when this tag tool writes (P14)')
     a = ap.parse_args()
     os.makedirs(a.state, exist_ok=True)
     fn = writer if a.role == 'writer' else reader

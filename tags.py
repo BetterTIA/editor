@@ -210,6 +210,25 @@ def writes(u, sp):
     return calls + [('DeleteTag', {'softwarePath': sp, 'tagPath': tag_path(u, r['name'])}) for r in rows if r.get('delete')]
 
 
+def hmi_unbound(u, root, project):
+    """Check export after a PLC rename whose Upload warned that HMI tags stayed on the old name (write hmi_unbound) -> diffs
+    until the newest HMI export shows each of them on the new name."""
+    lost = next((w.get('hmi_unbound') for w in reversed(u.get('writes') or [])
+                 if w.get('ok') and w.get('tool') == 'TIAC_Writer'), None) or {}
+    have = {(d, r['name'].lower()): (t, r) for (d, _), (t, f) in tables(root, project, 'hmi').items() for r in hmi_table(f)} \
+        if lost else {}
+    diffs = []
+    for old, bound in lost.items():
+        new = next((r.get('new_name') for r in u['tags'] if r['name'] == old), old)
+        for x in bound:
+            d, _, n = x.partition('/')
+            t, r = have.get((d, n.lower()), (None, None))
+            if r is None or plc_root(r['plc_tag']).lower() != new.lower():
+                diffs.append('HMI tag %s does not point at %s in the HMI export%s (it pointed at %s before the rename) — rebind it '
+                             '(SetHmiTagPlcTags or in TIA), export the HMI tags, then check again' % (x, new, ' ' + t if t else '', old))
+    return diffs
+
+
 def text(v):
     """A comment for comparing: LF line ends, no blanks at the ends (TIA and its XML export differ there)."""
     return re.sub(r'\r\n?', '\n', str(v or '')).strip()
@@ -276,6 +295,8 @@ def check_failsafe(names, dry):
 def users(name, where_used, dry):
     """WhereUsed (+ the userCount of the dry run) -> problem or None: a deleted tag must be used nowhere."""
     a = lower(where_used)
+    if not isinstance(a, dict) or not isinstance(a.get('items'), list):     # unreadable is not "unused"
+        return '%s: the WhereUsed answer cannot be read, so whether it is used is unknown — delete only an unused tag' % name
     found = items(a)
     n = max(len(found), int((a.get('meta') or {}).get('usercount') or 0),
             int(next((x.get('usercount') or 0 for x in items(dry) if str(x.get('oldname') or '').lower() == name.lower()), 0)))
@@ -309,11 +330,16 @@ def check_hmi_before(u, tia_tags):
     return bad
 
 
-def hmi_usage(dry_rename, dry_delete):
+def hmi_usage(dry_rename, dry_delete, dels=()):
     """The dry runs of RenameHmiTags / DeleteHmiTags -> problems: a script line with a renamed name, a deleted tag still in
-    use (dynamization, script, alarm) or refused."""
+    use (dynamization, script, alarm) or refused; an answer that cannot be read, or a deleted tag missing from it, too."""
+    if dry_rename is not None and not lower(dry_rename):
+        return ['the RenameHmiTags dry run cannot be read, so the script lines with the old names are unknown']
     bad = ['script line %s/%s holds "%s" — change it with ReplaceInHmiScripts first' % (x.get('screen'), x.get('item'), x.get('text'))
            for x in (lower(dry_rename).get('usages') or [] if dry_rename else []) if isinstance(x, dict) and x.get('kind') == 'script']
+    seen = {str(x.get('name') or '').lower() for x in items(dry_delete)} if dry_delete else set()
+    bad += ['%s: not in the answer of the DeleteHmiTags dry run, so whether it is used is unknown' % n
+            for n in dels if n.lower() not in seen]
     for x in items(dry_delete) if dry_delete else []:
         d = {k: v for k, v in (x.get('details') or {}).items() if k in ('dynamizations', 'scripts', 'alarms') and v}
         if x.get('ok') is False or d:

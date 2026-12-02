@@ -261,9 +261,17 @@ HMI tags that do not point at the new name); HMI — `GetHmiTags` (as in the exp
 the export, a safety tag, a tag fail-safe blocks use, or unknown = refused), `RenameHmiTags` / `DeleteHmiTags` dry runs
 (a script line holding the name, or a deleted tag still used = refused). Then `SetTagComment`, `RenameTags` (never
 `allowFailsafe`), `DeleteTag` / `RenameHmiTags`, `DeleteHmiTags`. A failed pre-check: NOTHING WAS WRITTEN; a failed write:
-WRITTEN PARTIALLY with the calls done. No SaveProject (save in TIA). *Check export*: the Reader exports only the table
-(`include: tagTables` / `tags`); every new name and comment present, every old and deleted name gone. In a group the tags
-edits without deletions go before the code, those with deletions after it.
+WRITTEN PARTIALLY with the calls done; a write call without an answer of the Writer: MAYBE WRITTEN — both mark the project
+unsafe to save (the next PLC Upload would start with SaveProject). The dry runs are the Writer's own (`dryRun: true`
+returns before any setter; the Writer still wraps the call in an empty TIA transaction, as for the HMI Upload's dry runs).
+No SaveProject (like the HMI Upload; save in TIA — the next PLC Upload saves it before its first import). When HMI tags
+did not follow a PLC rename, the Upload message starts with `WARNING: HMI TAG BINDINGS NOT MOVED` and the write keeps
+`hmi_unbound`. *Check export*: the Reader exports only the table (`include: tagTables` / `tags`); every new name and
+comment present, every old and deleted name gone, and each `hmi_unbound` HMI tag on the new name in the newest HMI export
+(else a mismatch: rebind, export the HMI tags, check again). In a group the tags edits without deletions go before the
+code, those with deletions after it (an edit that renames and deletes goes after the code: split it when the code uses
+the new names); when the code is refused before its first write after a tags member wrote, the group answers per member
+instead of 409.
 
 **Shapes the Upload does not write** (D28): a network edit whose logic changes and whose "after" holds a `PID_…`
 technology instruction, or a math box (ADD, SUB, MUL, DIV, MOD, NEG, ABS, INC, DEC, CALCULATE, EXPT, SQR, SQRT) on a

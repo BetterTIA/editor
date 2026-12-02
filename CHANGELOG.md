@@ -9,6 +9,10 @@
   (as in the export, no safety tag / F-DB / fail-safe user — unknown is refused, a deleted tag unused, new names free,
   HMI script lines) — nothing is written when one check fails; the HMI tags bound to a renamed PLC tag are read again
   after it. *Check export* exports only the table. In a group: tags before the code, deletions after it.
+- Round 19 review: a write without an answer says MAYBE WRITTEN; a half-written table marks the project unsafe to save;
+  a PLC rename whose HMI tags did not follow stays a mismatch in *Check export* until an HMI export shows them on the
+  new name; an unreadable WhereUsed / HMI dry-run answer refuses; a group whose code is refused after a tags member
+  wrote answers per member (no false 409 "NOTHING WAS WRITTEN").
 
 ### Proposals and states (round 17)
 - New state **Tested NOK** beside Tested (P9): from Uploaded with what did not work (required), time and the version of

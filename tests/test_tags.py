@@ -10,6 +10,7 @@ from tests.common import PROJECT
 from tests import test_upload_safety as k9
 
 WRITES = ('SetTagComment', 'DeleteTag', 'RenameTags', 'RenameHmiTags', 'DeleteHmiTags')
+READS = ('GetPortals', 'Connect', 'GetTags', 'WhereUsed', 'GetHmiTags')
 
 
 class TestTags(unittest.TestCase):
@@ -23,6 +24,15 @@ class TestTags(unittest.TestCase):
 
     def writes(self):
         return [c['tool'] for c in self.calls() if c['tool'] in WRITES and c['arguments'].get('dryRun') is not True]
+
+    def assert_prechecks_read_only(self):
+        """Every Writer call before the first write is a read tool or a dry run (dryRun true, never a real x=x rename)."""
+        seq = self.calls()
+        n = next((i for i, c in enumerate(seq) if c['tool'] not in READS and c['arguments'].get('dryRun') is not True), len(seq))
+        self.assertTrue(n > 2, seq)
+        for c in seq[:n]:
+            self.assertTrue(c['tool'] in READS or c['arguments'].get('dryRun') is True, c)
+        self.assertTrue(all(c['tool'] in WRITES for c in seq[n:] if c['tool'] not in READS), seq[n:])
 
     def edit(self, rows, status=201, approve=True, **extra):
         s, u = self.req('POST', '/api/edits', dict({'project': PROJECT, 'round': 'P14', 'kind': 'tags',
@@ -85,12 +95,57 @@ class TestTags(unittest.TestCase):
         self.assertEqual(args['RenameTagsFalse']['renames'], 'Start_Povoleno=Start_Enable; Horn=Siren')
         self.assertNotIn('allowFailsafe', args['RenameTagsFalse'])
         self.assertEqual((args['SetTagCommentNone']['tagPath'], args['SetTagCommentNone']['culture']), ('Default tag table/Horn', 'en-US'))
+        self.assert_prechecks_read_only()
         self.assertIn('WARNING: HMI tag(s) HMI_1/Horn do not point at Siren', r['message'])   # the fake does not repoint them
+        self.assertTrue(r['message'].startswith('WARNING: HMI TAG BINDINGS NOT MOVED (HMI_1/Horn)'), r['message'])
+        s, k = self.req('POST', '/api/edits/%s/check' % u['id'], {})
+        self.assertFalse(k['match'], k)                   # the tag table matches, the HMI binding is not proven
+        self.assertEqual(k['edit']['state'], 'Signed')
+        self.assertIn('HMI tag HMI_1/Horn does not point at Siren', k['message'])
+        call = [c for c in self.calls() if c['role'] == 'reader'][-1]['arguments']
+        self.assertEqual((call['include'], call['pathPrefixes']), (['tagTables'], ['PLC_1/Tags/Default tag table']))
+        src = os.path.join(self.root, PROJECT, '20261012-120000', 'HMI_1', 'Tags', 'Default tag table.json')
+        with open(src, encoding='utf-8-sig') as f:        # rebound by hand in TIA, then an HMI export
+            t = json.load(f)
+        for x in t['tags']:
+            if x['name'] == 'Horn':
+                x['plcTag'] = '"Siren"'
+        dst = os.path.join(self.root, PROJECT, '20991231-235959', 'HMI_1', 'Tags')
+        os.makedirs(dst)
+        with open(os.path.join(dst, 'Default tag table.json'), 'w', encoding='utf-8') as f:
+            json.dump(t, f)
         s, k = self.req('POST', '/api/edits/%s/check' % u['id'], {})
         self.assertTrue(k['match'], k)
         self.assertEqual(k['edit']['state'], 'Checked')
-        call = [c for c in self.calls() if c['role'] == 'reader'][-1]['arguments']
-        self.assertEqual((call['include'], call['pathPrefixes']), (['tagTables'], ['PLC_1/Tags/Default tag table']))
+
+    def test_plc_written_partially_or_no_answer_marks_unsafe(self):
+        import server
+        for flag, start in (('--fail-tag-tool', 'WRITTEN PARTIALLY: 1 of 2 Writer call(s) were written (SetTagComment)'),
+                            ('--die-tag-tool', 'WRITTEN PARTIALLY: 1 of 2 Writer call(s) were written (SetTagComment), '
+                                               'RenameTags got no answer')):
+            with self.subTest(flag=flag):
+                self.tearDown()
+                self.setUp()
+                self.start(flag, 'RenameTags')
+                r = self.upload(self.edit([{'name': 'Horn', 'new_name': 'Siren', 'comment_after': 'Siren of the line'}]))
+                self.assertFalse(r['ok'], r)
+                self.assertTrue(r['message'].startswith(start), r['message'])
+                self.assertIn('half changed by the failed Upload', server.state.load(self.data, PROJECT).get('unsafe_to_save'))
+        self.tearDown()
+        self.setUp()
+        self.start('--die-tag-tool', 'SetTagComment')
+        r = self.upload(self.edit([{'name': 'Horn', 'comment_after': 'Siren of the line'}]))
+        self.assertTrue(r['message'].startswith('MAYBE WRITTEN: SetTagComment got no answer'), r['message'])
+        self.assertTrue(server.state.load(self.data, PROJECT).get('unsafe_to_save'))
+
+    def test_unreadable_answers_refuse(self):
+        import tags
+        self.assertIn('cannot be read', tags.users('Fuse_OK', 'not json', {}))
+        self.assertIn('cannot be read', tags.users('Fuse_OK', '{"message": "x"}', {}))
+        self.assertIsNone(tags.users('Fuse_OK', '{"items": []}', {}))
+        self.assertEqual(tags.hmi_usage(None, '{"items": []}', ['A']),
+                         ['A: not in the answer of the DeleteHmiTags dry run, so whether it is used is unknown'])
+        self.assertIn('cannot be read', tags.hmi_usage('???', None)[0])
 
     def test_hmi_binding_followed(self):
         self.start('--hmi-follows')
@@ -115,6 +170,7 @@ class TestTags(unittest.TestCase):
                 self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. Upload stopped at pre-checks before any write'), r['message'])
                 self.assertIn(why, r['message'])
                 self.assertEqual(self.writes(), [])
+                self.assertTrue(all(c['tool'] in READS or c['arguments'].get('dryRun') is True for c in self.calls()))
                 self.assertEqual(r['edit']['state'], 'Approved')
 
     def test_plc_changed_in_tia_or_name_taken(self):
@@ -148,6 +204,7 @@ class TestTags(unittest.TestCase):
         seq = [(c['tool'], c['arguments'].get('dryRun')) for c in self.calls()]
         self.assertEqual(seq, [('GetPortals', None), ('Connect', None), ('GetHmiTags', None), ('RenameHmiTags', True),
                                ('DeleteHmiTags', True), ('RenameHmiTags', False), ('DeleteHmiTags', False)])
+        self.assert_prechecks_read_only()
         s, k = self.req('POST', '/api/edits/%s/check' % u['id'], {})
         self.assertTrue(k['match'], k)
         self.assertEqual(k['edit']['state'], 'Checked')
@@ -183,6 +240,23 @@ class TestTags(unittest.TestCase):
         tools = [c['tool'] for c in self.calls()]
         self.assertLess(tools.index('SetTagComment'), tools.index('ImportFromDocuments'))
         self.assertEqual({x['edit'] for x in r['results']}, {net, u['id']})
+
+    def test_group_code_refused_after_the_tags_were_written(self):
+        """P15 refuses the code after a tags member wrote: no 409 'NOTHING WAS WRITTEN' for the group, the tags member says
+        it is written (Signed), the code member that nothing was written for it."""
+        self.start('--broken', 'FB_Conveyor')
+        net = self.proposal(approve=False)
+        u = self.edit([{'name': 'Horn', 'comment_after': 'Siren'}], approve=False)
+        self.req('POST', '/api/groups', {'edit_ids': [net, u['id']]})
+        self.req('POST', '/api/groups/G001/state', {'state': 'Approved'})
+        s, r = self.req('POST', '/api/groups/G001/upload', {})
+        self.assertEqual(s, 200, r)
+        self.assertFalse(r['ok'], r)
+        res = {x['edit']: x for x in r['results']}
+        self.assertTrue(res[u['id']]['ok'], res)
+        self.assertTrue(res[net]['message'].startswith('NOTHING WAS WRITTEN for this member: Upload refused before any write'), res)
+        self.assertEqual(self.req('GET', '/api/edits/' + u['id'])[1]['edit']['state'], 'Signed')
+        self.assertEqual(self.req('GET', '/api/edits/' + net)[1]['edit']['state'], 'Approved')
 
     def test_mcp_propose_and_update(self):
         import mcp_server

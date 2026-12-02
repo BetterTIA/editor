@@ -921,7 +921,10 @@ def _upload_tags(root, data, uid, u, mcp, timeout, portal):
     """Approved tags edit -> TIAC_Writer: GetPortals, Connect, the pre-checks (only reads and dry runs), then the writes of
     tags.writes -> Signed (by TIAC_Writer). Any pre-check that fails or cannot read its answer refuses the Upload before
     the first write (tags.Refused / a failed step: NOTHING WAS WRITTEN). A PLC rename re-reads afterwards the HMI tags
-    bound to the tag and warns when they still name the old one. Like the HMI Upload, no SaveProject."""
+    bound to the tag and warns when they still name the old one (then the Check export stays a mismatch until an HMI export
+    shows them on the new name). Like the HMI Upload, no SaveProject (short, transaction-wrapped calls; the PLC Upload's
+    SaveProject before its first import saves them later); a half-written table — or a write without answer — marks the
+    project unsafe to save, so the next PLC Upload does not save it."""
     s = state.load(data, u['project'])
     try:
         plc_sp = _tia(s, u['project'], data)['softwarePath']
@@ -938,7 +941,7 @@ def _upload_tags(root, data, uid, u, mcp, timeout, portal):
     except Exception:
         TIA_LOCK.release()
         raise
-    steps, done, notes = [], [], []
+    steps, done, notes, lost, sent = [], [], [], {}, []
     try:
         try:
             with _client(mcp, 'writer', timeout) as k:
@@ -950,22 +953,37 @@ def _upload_tags(root, data, uid, u, mcp, timeout, portal):
                     raise tags.Refused('; '.join(bad))
                 for nm, arg in calls:
                     def write():
+                        sent.append(nm)
                         r = k.call(nm, arg)
                         done.append(nm)               # the call went through: a batch with failed items wrote the others
                         return tags.written(nm, r)
                     _step(steps, '%s %s' % (nm, arg.get('tagPath') or arg.get('renames') or arg.get('names')), write)
-                notes = _tags_bound_after(u, call, bound)
-            ok, message = True, ('%d Writer call(s) written to the %s tag table %s/%s — compile and save the project in TIA (the '
-                                 'Writer does not call SaveProject)%s' % (len(calls), u['side'].upper(), u['device'], u['table'],
-                                                                          ''.join(' · ' + x for x in notes)))
+                notes, lost = _tags_bound_after(u, call, bound)
+            ok, message = True, ('%s%d Writer call(s) written to the %s tag table %s/%s — compile and save the project in TIA (the '
+                                 'Writer does not call SaveProject)%s' % (
+                                     'WARNING: HMI TAG BINDINGS NOT MOVED (%s) — the Check export stays a mismatch until the '
+                                     'HMI export shows them on the new name. ' % ', '.join(x for b in lost.values() for x in b)
+                                     if lost else '', len(calls), u['side'].upper(), u['device'], u['table'],
+                                     ''.join(' · ' + x for x in notes)))
         except Exception as e:                        # whatever stops it must be recorded
             failed = steps and not steps[-1]['ok'] and steps[-1]['step'] not in ('GetPortals', 'Connect')
             ok, message = False, ('Upload stopped at %s: %s' % (steps[-1]['step'], _reason(e)) if failed else
                                   CONNECTION_ERROR + str(e) if isinstance(e, mcp_client.MCPError) else 'Upload stopped: %s' % e)
-            message = ('WRITTEN PARTIALLY: %d of %d Writer call(s) were written (%s) — the tag table is half changed in TIA '
-                       '(not saved): close TIA without saving or finish it by hand. ' % (len(done), len(calls), ', '.join(done))
-                       if done else 'NOTHING WAS WRITTEN. ') + message
+            # a write call that got no answer of the Writer (timeout, Writer gone) may have changed TIA; an answered error
+            # rolled its transaction back
+            unknown = len(sent) > len(done) and 'returned an error' not in str(e)
+            message = ('WRITTEN PARTIALLY: %d of %d Writer call(s) were written (%s)%s — the tag table is half changed in TIA '
+                       '(not saved): close TIA without saving or finish it by hand. ' % (
+                           len(done), len(calls), ', '.join(done), ', %s got no answer' % sent[-1] if unknown else '')
+                       if done else 'MAYBE WRITTEN: %s got no answer of the Writer — whether it changed the tag table is not '
+                       'known: check it in TIA, close TIA without saving if unsure. ' % sent[-1] if unknown
+                       else 'NOTHING WAS WRITTEN. ') + message
+            if done or unknown:                       # the next PLC Upload starts with SaveProject: not with a half table
+                _set_unsafe(data, u['project'], 'tag table %s/%s half changed by the failed Upload of %s' % (
+                    u['device'], u['table'], uid))
         write = {'time': state.now(), 'tool': 'TIAC_Writer', 'steps': steps, 'ok': ok, 'message': message}
+        if lost:
+            write['hmi_unbound'] = lost
         u = _write(data, uid, write, 'Signed' if ok else None, 'TIAC_Writer')
     finally:
         TIA_LOCK.release()
@@ -984,7 +1002,7 @@ def _tags_prechecks(root, u, call, sp, plc_sp):
                                                                              'dryRun': True}) if tags.renames(rows) else None
         dd = call('DeleteHmiTags dry run (usages)', 'DeleteHmiTags', {'softwarePath': sp, 'names': ';'.join(dels), 'dryRun': True,
                                                                        'checkUsages': True}) if dels else None
-        return bad + tags.hmi_usage(dr, dd), bound
+        return bad + tags.hmi_usage(dr, dd, dels), bound
     bad += tags.check_plc_before(u, tags.items(call('GetTags (before, isSafety)', 'GetTags', {'softwarePath': sp})))
     dry = call('RenameTags dry run (fail-safe users, free names)', 'RenameTags',
                {'softwarePath': sp, 'renames': tags.renames(rows, identity=True), 'dryRun': True})
@@ -1035,8 +1053,9 @@ def _hmi_tags_safety(root, u, call, plc_sp):
 
 def _tags_bound_after(u, call, bound):
     """After a PLC rename: the HMI tags that pointed at the old name, read again -> notes (a WARNING when one does not point at
-    the new name). Never raises: the writes are done."""
-    notes = []
+    the new name) and {old name: [HMI tags not shown on the new name]} (kept in the write: the Check export waits for an
+    HMI export with them on the new name). Never raises: the writes are done."""
+    notes, lost = [], {}
     for old, b in bound.items():
         new = next(r['new_name'] for r in u['tags'] if r['name'] == old)
         try:
@@ -1045,11 +1064,14 @@ def _tags_bound_after(u, call, bound):
         except Exception as e:
             notes.append('WARNING: the HMI tags %s bound to %s could not be read again (%s) — check them in TIA' % (
                 ', '.join(b), old, _reason(e)[:300]))
+            lost[old] = list(b)
             continue
-        lost = [x for x in b if x not in tags.bound_now(new, answers)]
+        miss = [x for x in b if x not in tags.bound_now(new, answers)]
+        if miss:
+            lost[old] = miss
         notes.append('WARNING: HMI tag(s) %s do not point at %s (renamed from %s) — rebind them (SetHmiTagPlcTags) or in TIA'
-                     % (', '.join(lost), new, old) if lost else 'HMI tag(s) %s point at %s' % (', '.join(b), new))
-    return notes
+                     % (', '.join(miss), new, old) if miss else 'HMI tag(s) %s point at %s' % (', '.join(b), new))
+    return notes, lost
 
 
 def _check_tags(root, data, uid, u, body, batch=None):
@@ -1059,8 +1081,9 @@ def _check_tags(root, data, uid, u, body, batch=None):
     hit = tags.tables(root, u['project'], u['side'], ts).get((u['device'], u['table']))
     if hit is None:
         raise KeyError('tag table %s/%s is not in the export%s' % (u['device'], u['table'], ' ' + ts if ts else ''))
-    match, diffs = tags.check(u, tags.read(u['side'], hit[1]))
-    return _export_check(data, uid, u, body, batch, match, diffs, [], hit[0], None)
+    _, diffs = tags.check(u, tags.read(u['side'], hit[1]))
+    diffs += tags.hmi_unbound(u, root, u['project'])  # never Checked while the Upload's HMI warning stands unproven
+    return _export_check(data, uid, u, body, batch, not diffs, diffs, [], hit[0], None)
 
 
 def api_edit_state(data, uid, body):
@@ -3685,9 +3708,15 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
         res.append({'edit': u['id'], 'ok': r['ok'], 'message': r['message']})
         ok = r['ok']
     if plc and ok:
-        r = api_upload_plc(root, data, plc, mcp, timeout, portal, tia, why, compile)
-        res += [{'edit': x, 'ok': r['ok'], 'message': r['message']} for x in r['edits']]
-        ok, via = r['ok'], r['write'].get('via')
+        try:
+            r = api_upload_plc(root, data, plc, mcp, timeout, portal, tia, why, compile)
+            res += [{'edit': x, 'ok': r['ok'], 'message': r['message']} for x in r['edits']]
+            ok, via = r['ok'], r['write'].get('via')
+        except state.StateError as e:                 # refused before its first write (P15, D28) — but tags are written
+            if not first:
+                raise
+            res += [{'edit': u['id'], 'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: %s' % e} for u in plc]
+            ok = False
     elif plc:
         res += [{'edit': u['id'], 'ok': False, 'message': stopped} for u in plc]
     for u in last + hmis:                             # D22: said for every member, not only for the one that failed
