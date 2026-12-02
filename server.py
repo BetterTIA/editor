@@ -531,6 +531,9 @@ def _new_delete_network(root, project, block, body):
     if not (net['language'] == 'LAD' or net['language'] == 'FBD' and net.get('signals') is not None):
         raise state.StateError('deleting a network only for LAD or FBD networks (this one is %s)' % (net['language'] or '?'), 400)
     titles = [n['title'] for n in api_block(root, project, block, net['ts'])['networks']]
+    if len(titles) == 1:                              # answer 8: a block without networks — TIA may not take it back
+        raise state.StateError('NW %d is the only network of %s — a block is not left without networks; change the network '
+                               'instead, or delete the block by hand in TIA' % (nw, block), 400)
     if net['title'] and titles.count(net['title']) > 1:
         raise state.StateError('the title "%s" occurs %d× in the block — the export check finds the network by its title, '
                                'make it unique first' % (net['title'], titles.count(net['title'])), 400)
@@ -1091,9 +1094,11 @@ def api_edit_state(data, uid, body):
         raise state.StateError('the body must be a JSON object', 400)
     with state.LOCK:
         project, s, u = state.find(data, uid)
+        _adopt_signed_by_check(u, body.get('state'))
         state.change_state(u, body.get('state'), body.get('by'), body.get('reason'),
                            state.version_for(s, body.get('state'), body.get('version')))
         _keep_version(s, [u])
+        _follow_reverts(s, [u], body.get('by'))
         state.save(data, project, s)
     return u
 
@@ -1126,6 +1131,9 @@ def _record_checks(data, bodies, advance):
             u.setdefault('checks', []).append({
                 'time': state.now(), 'match': body['match'], 'export_ts': str(body.get('export_ts') or ''),
                 'note': str(body.get('note') or '')})
+            fresh = advance and body['match'] and u['state'] == 'Approved' and _adopt_fresh(u, body.get('export_ts'))
+            if fresh:                                 # P8 b: already in TIA — Signed with the export as the evidence
+                state.change_state(u, 'Signed', body.get('by') or 'export check', ADOPTED % body['export_ts'])
             if advance and body['match'] and u['state'] == 'Signed':
                 state.change_state(u, 'Checked', body.get('by') or 'export check')
             res.append(u)
@@ -1266,10 +1274,16 @@ def api_edit_detail(data, uid, width=0, root=None):
             'this edit goes that way (%s), so Upload refuses it: make the change by hand (TIA steps)' % why) if why else (
             'it goes through documents alone, but not in a group with a new network, an OB or a GRAPH block, with the TIA '
             'setting "every Upload through SimaticML" or with an Upload without CompileBlock')))
-    if _outside_note(u):                              # D26 / P12: the blocks outside are not checked
-        res['warnings'].append(_outside_note(u))
+    if _outside_note(u):                              # D26 / P12 / answer 7: the blocks outside, checked at the Upload
+        res['warnings'].append('%s: only %s itself is checked here — the Upload reads the cross-references of %s (Reader: '
+                               'instance DBs, callers, HMI) first and refuses, NOTHING WRITTEN, while anything outside '
+                               'uses them or the Reader cannot tell' % (u['id'], u['block'], ', '.join(
+                                   m['name'] for m in u['members'])))
     nw_ = _not_writable(u)
-    if nw_:                                           # D28: refused by the Upload before any write
+    if _adopted_unchanged(u):                         # P8 b: nothing to write
+        res['upload_note'] = ADOPT_NOTE
+        res['adopt_check'] = u['state'] == 'Approved'
+    elif nw_:                                         # D28: refused by the Upload before any write
         res['warnings'].insert(0, 'Upload cannot write this edit: %s' % nw_)
         res['upload_note'] = nw_
     elif _reorder_only(u):                            # D24: refused by the Upload before any write
@@ -1288,6 +1302,8 @@ def api_edit_detail(data, uid, width=0, root=None):
         res['warnings'].insert(0, 'The last export check is a MISMATCH, but the change is already %s — the state does not go '
                                      'back by itself; check what was written to the project.' % u['state'])
     following, previous = state.transitions(u)
+    res['can_revert'] = u['state'] in REVERTIBLE and u.get('kind') not in NO_BLOCK    # P8: no revert of HMI / tags
+    res['can_adopt'] = u['state'] in ADOPTABLE and u.get('kind', 'network') in ('network', 'new_network')
     res.update({'edit': u, 'next': following, 'previous': previous, 'checked_allowed': state.checked_allowed(u),
                 'versions': state.next_versions(s) if following == 'Uploaded' else None,
                 'errors': _validate(u['after'], u.get('f'), root, u['project'], _before(u)) if 'after' in u else []})
@@ -1789,7 +1805,8 @@ def _connect(k, steps, portal):
 
 def _write(data, uid, write, new_state, by, note=None):
     """Store the Upload/Check record in u['writes'] and on success change the state (if nobody changed it meanwhile);
-    note goes into that history entry (D12: 'waiting for Rebuild all')."""
+    note goes into that history entry (D12: 'waiting for Rebuild all'), and the write's F-program notices (answer 1 A:
+    failsafe loud, failsafe_quiet one line; without a state change the write record carries them alone)."""
     with state.LOCK:
         project, s, u = state.find(data, uid)
         u.setdefault('writes', []).append(write)
@@ -1798,6 +1815,7 @@ def _write(data, uid, write, new_state, by, note=None):
                 state.change_state(u, new_state, by)
                 if note:
                     u['history'][-1]['note'] = note
+                u['history'][-1].update({k: write[k] for k in ('failsafe', 'failsafe_quiet') if write.get(k)})
             except state.StateError as e:
                 write['message'] += ' · state unchanged: %s' % e
         state.save(data, project, s)
@@ -2048,6 +2066,8 @@ def api_upload(root, data, uid, mcp, timeout=300, portal=None, compile=True):
     if u.get('group'):
         raise state.StateError('%s is member %d of group %s — upload the group (members in order), not one member: '
                                'alone it leaves the block half changed' % (uid, u['group']['order'], u['group']['id']))
+    if _adopted_unchanged(u):
+        raise state.StateError('Upload refused before any write — NOTHING WAS WRITTEN: %s' % ADOPT_NOTE)
     if _is_f_edit(root, u):
         raise state.StateError('F-block: no Upload — make the change by hand following the TIA steps')
     _upload_guard(s, lambda: _unsafe_check(data, u['project'], s, mcp, timeout, portal))
@@ -2055,6 +2075,7 @@ def api_upload(root, data, uid, mcp, timeout=300, portal=None, compile=True):
         return _upload_hmi(data, uid, u, mcp, timeout, portal)
     if u.get('kind') == 'tags':
         return _upload_tags(root, data, uid, u, mcp, timeout, portal)
+    u = _as_written(u)
     if _reorder_only(u):
         raise state.StateError('Upload refused before any write: %s' % REORDER_ONLY)
     tia = _tia(s, u['project'], data)
@@ -2233,11 +2254,23 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
         raise
     save, software = tia.get('save') != 'no', compile and not _has_f_blocks(root, project)
     steps, work, done, restore, bad, previews = [], tempfile.mkdtemp(prefix='tiac_upload_'), [], [], [], []
-    saved, gone, fallback, xml_blocks = False, None, [], []
+    saved, gone, fallback, xml_blocks, fsafe = False, None, [], [], []
     sp = tia['softwarePath']
 
     def step(name, fn):
         return _step(steps, name, fn)
+
+    def fcall(k, label, tool, arg, *t):
+        """A compile call; answer 1 (A): a compile that covered the safety program is collected for the top of the
+        message (fsafe) — never a refusal."""
+        where = '%s%s %s' % (label, tool, arg.get('path') or arg.get('softwarePath'))
+        try:
+            r = k.call(tool, arg, *t)
+        except Exception as e:
+            fsafe.extend(x for x in [_failsafe_note(where, str(e))] if x and x not in fsafe)
+            raise
+        fsafe.extend(x for x in [_failsafe_note(where, r)] if x and x not in fsafe)
+        return r
 
     def consistent(k, sp, bpath, label=''):
         """CompileBlock; when it fails, CompileBlock of its group (D23 / P1: a block that compiles only with the blocks of its
@@ -2247,7 +2280,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
         block, grp = bpath.rsplit('/', 1)[-1], bpath.rsplit('/', 1)[0] if '/' in bpath else ''
         dead = lambda: k.p is None or k.p.poll() is not None
         try:
-            step(label + 'CompileBlock', lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': bpath}), block))
+            step(label + 'CompileBlock', lambda: _compiled(fcall(k, label, 'CompileBlock', {'softwarePath': sp, 'path': bpath}), block))
             return
         except Exception as e:
             if dead():
@@ -2256,7 +2289,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
         if grp and not _group_has_f(root, project, grp):
             try:
                 step(label + 'CompileBlock (group %s)' % grp,
-                     lambda: _compiled(k.call('CompileBlock', {'softwarePath': sp, 'path': grp}), block))
+                     lambda: _compiled(fcall(k, label, 'CompileBlock', {'softwarePath': sp, 'path': grp}), block))
                 return
             except Exception as e:
                 if dead():
@@ -2267,7 +2300,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                 raise first
             raise s7dcl_write.WriteError(' · '.join(errors))
         try:
-            step(label + 'CompileSoftware', lambda: _compiled(k.call('CompileSoftware', {'softwarePath': sp},
+            step(label + 'CompileSoftware', lambda: _compiled(fcall(k, label, 'CompileSoftware', {'softwarePath': sp},
                                                                     max(timeout, OPEN_TIMEOUT)), block))
         except Exception as e:
             raise s7dcl_write.WriteError(' · '.join(errors + ['then CompileSoftware: ' + _reason(e)[:COMPILE_CUT]]))
@@ -2372,6 +2405,9 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
             p['file'] = file
         return p
     try:
+        outside, xref_notes = _outside_uses(mcp, timeout, root, data, project, tia, order)
+        if outside:                                   # answer 7: before the Writer is even started
+            raise state.StateError('Upload refused before any write — NOTHING WAS WRITTEN. %s' % ' · '.join(outside))
         blocks = list(dict.fromkeys(u['block'] for u in order))
         try:
             with _client(mcp, 'writer', timeout) as k:
@@ -2431,7 +2467,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                     if not compile:
                         message += (' · NOT COMPILED: %s wait for Rebuild all — %s; the Check can export the block only '
                                     'after it' % (', '.join(blocks), REBUILD_HINT))
-                    message += ''.join(' · WARNING ' + x for x in map(_outside_note, order) if x)
+                    message += ''.join(' · ' + x for x in xref_notes)
                     message += ' — save the project in TIA to keep the change%s' % (
                         ' (it was saved right before the import, without the change)' if saved else '')
                 except Exception as e:
@@ -2501,7 +2537,11 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                 message += ' · the files of this attempt are kept in %s' % keep
             except OSError as e:
                 message += ' · the files of this attempt could not be kept (%s)' % e
+        loud, quiet = [t for x, t in fsafe if x], [t for x, t in fsafe if not x]
+        if loud:                                      # answer 1 (A): at the very top, also above D22 / BLOCK INCONSISTENT
+            message = '%s — %s' % (' · '.join(loud), message)
         write = {'time': state.now(), 'tool': 'TIAC_Writer', 'steps': steps, 'ok': ok, 'message': message}
+        write.update({k: v for k, v in (('failsafe', loud), ('failsafe_quiet', quiet)) if v})
         if why and (xml_blocks or not fallback):
             write['via'] = 'SimaticML'
         if previews:
@@ -2523,8 +2563,9 @@ def api_check(root, data, uid, mcp, timeout=300):
     """Signed change -> TIAC_Reader export_to_folder (block into a new export root folder) -> export check
     -> on a match Checked (by TIAC_Reader); on a mismatch it stays Signed and the check is recorded as a mismatch."""
     project, s, u = state.find(data, uid)
-    if u['state'] != 'Signed':
-        raise state.StateError('Check only in state Signed (now %s)' % u['state'])
+    if u['state'] != 'Signed' and not (u['state'] == 'Approved' and _adopted_unchanged(u)):
+        raise state.StateError('Check only in state Signed, or Approved for an edit adopted from TIA unchanged (now %s)'
+                               % u['state'])
     ppath = next((p.get('project_path') for p in state.registry(data) if p['name'] == project), None)
     if u.get('kind') == 'hmi_screen':                 # the screens of the HMI into a new folder of the export root
         tool, arg, index = 'export_hmi_to_folder', {'hmiName': u['hmi'], 'include': ['screens'], 'pathPrefixes': ['Screens']}, \
@@ -3336,19 +3377,21 @@ def _group_view(project, gid, members):
     low = min(state.rank(u['state']) for u in members)
     no = any(u['state'] == state.DISAPPROVED for u in members)
     nok = not no and state.STATES[low] == 'Tested' and any(u['state'] == state.TESTED_NOK for u in members)
+    rev = all(u['state'] == state.REVERTED for u in members)          # P8: every member reverted
     g = {'id': gid, 'project': project, 'name': members[0]['group'].get('name') or '', 'task': members[0]['group'].get('task'),
          'card': members[0]['group'].get('card') or '', 'card_title': members[0]['group'].get('card_title') or '',
-         'state': state.DISAPPROVED if no else state.TESTED_NOK if nok else state.STATES[low],
+         'state': state.REVERTED if rev else state.DISAPPROVED if no else state.TESTED_NOK if nok else state.STATES[low],
          'f': any(u.get('f') for u in members), 'blocks': sorted({u['block'] for u in members}),
          'members': [{'id': u['id'], 'order': u['group']['order'], 'kind': u.get('kind', 'network'), 'block': u['block'],
                       'where': procedure.header(u), 'state': u['state'], 'f': bool(u.get('f')), 'note': u.get('note') or '',
-                      'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
+                      'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok'),
+                      'reverted': u.get('reverted')}
                      for u in members]}
     g['texts'] = [dict(r, block=u['block'], edit=u['id']) for u in members for r in _text_rows(u)]     # P13: one table
     g['tags'] = [dict(r, table='%s %s/%s' % (u['side'].upper(), u['device'], u['table']), edit=u['id'])
                  for u in members if u.get('kind') == 'tags' for r in u['tags']]                       # P14: one table
     g['next'] = state.STATES[low + 1] if low + 1 < len(state.STATES) and not no and not nok else None
-    g['previous'] = 'Proposal' if no else 'Uploaded' if nok else state.STATES[low - 1] if low > 0 else None
+    g['previous'] = None if rev else 'Proposal' if no else 'Uploaded' if nok else state.STATES[low - 1] if low > 0 else None
     if g['f']:
         g['f_note'] = 'one F-signature change — write all members, then compile the safety program'
     return g
@@ -3606,6 +3649,7 @@ def api_group_state(data, gid, body):
             if u['state'] == target:
                 continue
             try:
+                _adopt_signed_by_check(u, target)
                 state.change_state(json.loads(json.dumps(u)), target, body.get('by'), body.get('reason'), version)  # a trial
             except state.StateError as e:
                 why.append('%s: %s' % (u['id'], e))
@@ -3617,6 +3661,7 @@ def api_group_state(data, gid, body):
         for u in moved:
             state.change_state(u, target, body.get('by'), body.get('reason'), version)
         _keep_version(s, moved)
+        _follow_reverts(s, moved, body.get('by'))
         state.save(data, project, s)
     return api_group(data, gid)
 
@@ -3674,7 +3719,7 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
     if not_ready:
         raise state.StateError('Upload of a group only when every member is Approved: %s' % ', '.join(not_ready))
     _upload_guard(s, lambda: _unsafe_check(data, project, s, mcp, timeout, portal))
-    plc = [u for u in members if u.get('kind') not in NO_BLOCK]
+    plc = [_as_written(u) for u in members if u.get('kind') not in NO_BLOCK]
     hmis = [u for u in members if u.get('kind') == 'hmi_screen']
     # P14: tags first (PLCRuleSet §2: variables before the code), a tags edit that deletes after the code (it may free them)
     first = [u for u in members if u.get('kind') == 'tags' and not any(r.get('delete') for r in u['tags'])]
@@ -3689,6 +3734,9 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
             refused.append('%s: %s' % (u['id'], e))
     refused += ['%s: SimaticML (%s): %s' % (u['id'], why, r) for u in plc for r in [why and xml_refused(root, u)] if r]
     refused += ['%s: %s' % (u['id'], r) for u in plc for r in [_reorder_only(u)] if r]
+    refused += ['%s: %s' % (u['id'], ADOPT_NOTE) for u in plc if _adopted_unchanged(u)]
+    if first and plc and not refused:                 # answer 7 before the tags are written (api_upload_plc reads it again)
+        refused += _outside_uses(mcp, timeout, root, data, project, tia, plc)[0]
     if hmis and not refused:                          # D5: the Writer's dry runs, before the PLC part writes anything
         refused += [r for r in [_hmi_dry_runs(mcp, timeout, portal, hmis)] if r]
     if refused:
@@ -3725,6 +3773,346 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
         ok = r['ok']
     ok = len(res) == len(members) and all(x['ok'] for x in res)
     return dict({'group': gid, 'ok': ok, 'results': res, 'view': api_group(data, gid)}, **({'via': via} if via else {}))
+
+
+# ---------- answer 1 (A): a compile that covered the safety program is said loudly, never refused ----------
+
+F_NOTICE = re.compile(r'(F-PROGRAM (?:MAY HAVE BEEN )?COMPILED|F-signature unchanged|F-program presumably not compiled)\b[^\n]*')
+F_END = '(Safety Administration).'                  # W9: the "maybe" notice ends with this sentence
+
+
+def _failsafe_note(where, text):
+    """A CompileBlock / CompileSoftware answer (or error text) -> (loud, 'F-PROGRAM COMPILED - … (where)') from the Writer's
+    W9 notice: its `failsafe` field {compiled: true | false | "maybe", message, signatureBefore?, signatureAfter?, usedBy},
+    or an error text starting with the notice (an error carries no field). Loud = compiled is not false / the text says
+    F-PROGRAM; quiet = 'F-signature unchanged' / 'F-program presumably not compiled' (one line in the history).
+    No notice (a PLC without a safety program) -> None."""
+    for d in _dicts(_json_any(text)):
+        f = next((v for k, v in d.items() if k.lower() == 'failsafe' and isinstance(v, dict)), None)
+        if f is not None:
+            loud = f.get('compiled') not in (False, 'false')
+            m = str(f.get('message') or '') or ('F-PROGRAM %s - F-signature: %s -> %s' % (
+                'COMPILED' if f.get('compiled') is True else 'MAY HAVE BEEN COMPILED', f.get('signatureBefore') or '?',
+                f.get('signatureAfter') or '?') if loud else 'F-signature unchanged (%s)' % (f.get('signatureAfter') or '?'))
+            used = [str(x) for x in f.get('usedBy') or []]
+            return loud, '%s%s (%s)' % (m.rstrip('.'), ' — used by fail-safe: %s' % ', '.join(used[:10]) if used else '',
+                                        where)
+    m = F_NOTICE.search(str(text or ''))
+    if not m:
+        return None
+    s = m.group(0)
+    i = s.find(F_END)
+    s = s[:i + len(F_END)] if i >= 0 else s[:s.find('. ') + 1] if '. ' in s else s
+    return m.group(1).startswith('F-PROGRAM'), '%s (%s)' % (' '.join(s[:400].split()).rstrip('.'), where)
+
+
+# ---------- answer 7: a member deletion checks the cross-references (Reader) before the Upload writes anything ----------
+
+PARAMETERS = ('Input', 'Output', 'InOut')
+
+
+def _xref(k, steps, obj, tia, ppath):
+    """Reader cross_references_for obj -> the result dict; raises when the answer is an error, unreadable, incomplete
+    or truncated (a missing reference would not prove that nothing uses the member)."""
+    arg = {'objectPath': obj, 'maxLocations': 100000, 'plcName': tia.get('plcName') or tia['softwarePath']}
+    if ppath:
+        arg['projectPath'] = ppath
+    t = _step(steps, 'cross_references_for %s' % obj, lambda: k.call('cross_references_for', arg))
+    j = _json_any(t)
+    if isinstance(j, dict) and 'payload' in j:        # the real Reader: {"success": …, "payload": "<JSON text>", "error"}
+        if j.get('success') is False:
+            raise ValueError('%s: %s' % (obj, j.get('error') or t[:300]))
+        j = _json_any(j['payload']) if isinstance(j['payload'], str) else j['payload']
+    if isinstance(j, dict) and j.get('file') and not j.get('elements'):     # a large answer: the full result in a file
+        with open(j['file'], encoding='utf-8-sig') as f:
+            j = json.load(f)
+    if not isinstance(j, dict) or not isinstance(j.get('elements'), list):
+        raise ValueError('%s: unreadable answer %s' % (obj, t[:300]))
+    if j.get('incomplete') or j.get('truncated'):
+        raise ValueError('%s: incomplete answer (%s)' % (obj, j.get('warning') or j.get('note') or 'truncated'))
+    return j
+
+
+def _member_users(x, names, block):
+    """Uses of the members `names` (or of anything nested in them) in an instance DB's cross-references, outside the FB
+    block itself -> ['DB.member: user (type) @ location']. Only the known non-uses are skipped (a declaration, the DB-level
+    instance entry, what the member itself uses or is typed by); an unknown reference type or a user without locations
+    counts as a use (fail-safe)."""
+    want, res = {n.lower() for n in names}, []
+    for el in x['elements']:
+        segs = [s.strip('"').split('[')[0].lower() for s in (el.get('name') or '').split('.')]
+        if not want & set(segs[1:]):
+            continue
+        for us in el.get('usedBy') or []:
+            locs = [l for l in us.get('locations') or [{}] if l.get('referenceType') not in ('Uses', 'InstanceType')
+                    and l.get('access') not in ('Declaration', 'InstanceDB')]
+            if locs and us.get('name') != block:
+                res.append('%s: %s (%s) @ %s' % (el['name'], us.get('name'), us.get('typeName') or '?',
+                                                 locs[0].get('referenceLocation') or '?'))
+    return res
+
+
+def _multi_instances(root, project, fb):
+    """Blocks of the newest export that declare FB fb as a multi-instance, an array of them or a parameter instance (the
+    Reader's cross-references miss them); an unreadable catalog raises (the deletion is refused)."""
+    blocks = catalog.catalog(root, project)['blocks']
+    return sorted({b['name'] for b in blocks for v in (b.get('interface') or {}).values() for m in v
+                   if re.split(r'\s+of\s+', str(m.get('type') or ''), flags=re.I)[-1].strip().strip('"') == fb})
+
+
+def _outside_uses(mcp, timeout, root, data, project, tia, members):
+    """Answer 7: every delete_member edit (not Temp / Constant, not an OB) -> (refusals, notes). FB: its instance DBs and
+    their users (cross_references_for of the FB: calledVia), then each instance DB's members; a parameter (Input / Output /
+    InOut) of a called FB is refused (every call of it changes); a multi-instance in the newest export is refused (not in
+    the cross-references); an FC parameter is refused (the Reader lists no FC callers). The Reader missing, failing or
+    answering incomplete = refused (the safe side), with the round-17 explanation."""
+    dels = [u for u in members if u.get('kind') == 'delete_member' and u.get('section') not in ('Temp', 'Constant')
+            and (u.get('block_kind') or '').upper() != 'OB']
+    if not dels:
+        return [], []
+    refused, notes, steps = [], [], []
+    ppath = next((p.get('project_path') for p in state.registry(data) if p['name'] == project), None)
+    try:
+        with _client(mcp, 'reader', timeout) as k:
+            for u in dels:
+                names = [m['name'] for m in u['members']]
+                bk = (u.get('block_kind') or '?').upper()
+                if bk != 'FB':                        # FC: no callers in the Reader; unknown kind: not checkable either
+                    refused.append('%s: %s is an %s — the Reader lists no callers of an %s, so deleting its %s member(s) %s '
+                                   'cannot be checked; delete them by hand in TIA and update the calls' % (
+                                       u['id'], u['block'], bk, bk, u['section'], ', '.join(names)))
+                    continue
+                multi = _multi_instances(root, project, u['block'])
+                if multi:
+                    refused.append('%s: %s is a multi-instance in %s — the cross-references do not cover those uses; '
+                                   'delete %s by hand in TIA' % (u['id'], u['block'], ', '.join(multi), ', '.join(names)))
+                    continue
+                fb, found = _xref(k, steps, u['block'], tia, ppath), []
+                idbs = []
+                if not isinstance(fb.get('calledVia'), list) or not all(
+                        isinstance(c, dict) and c.get('instanceDb') for c in fb['calledVia']):
+                    raise ValueError('%s: the answer has no readable calledVia (the users of its instance DBs) — the Reader '
+                                     'did not take it for an FB, or it is too old' % u['block'])
+                for c in fb['calledVia']:
+                    users = [str(x) for x in c.get('usedBy') or []]
+                    if any(x.startswith('error:') for x in users):
+                        raise ValueError('the users of the instance DB %s are unreadable (%s)' % (c.get('instanceDb'), users))
+                    callers = [x for x in users if x.split(' @ ')[0] != u['block']]
+                    if u['section'] in PARAMETERS and callers:
+                        found.append('%s is called through %s by %s (a deleted %s parameter changes every call)' % (
+                            u['block'], c.get('instanceDb'), ', '.join(callers[:5]), u['section']))
+                    idbs.append(c.get('instanceDb'))
+                    found += _member_users(_xref(k, steps, c.get('instanceDb'), tia, ppath), names, u['block'])
+                if found:
+                    refused.append('%s: %s still used outside %s — %s' % (u['id'], ', '.join(names), u['block'],
+                                                                          '; '.join(found[:10])))
+                else:
+                    notes.append('%s: cross-references checked (Reader): no use of %s outside %s (instance DB(s): %s)' % (
+                        u['id'], ', '.join(names), u['block'], ', '.join(idbs) or 'none'))
+    except Exception as e:
+        return ['%s: the cross-references could not be read (%s), so the deletion is refused — %s' % (
+            u['id'], _reason(e)[:500], _outside_note(u)) for u in dels], []
+    return refused, notes
+
+
+# ---------- P8: revert an uploaded edit, adopt a manual change from TIA (new proposals linked to the original) ----------
+
+REVERTIBLE = ('Uploaded', 'Tested', state.TESTED_NOK)
+ADOPTABLE = ('Signed', 'Checked') + REVERTIBLE
+ADOPTED = ('already in TIA (adopted): the fresh export %s, taken after the approval, has the network as approved — it was '
+           'written by hand in TIA, no Upload needed')
+ADOPT_NOTE = ('adopted from TIA unchanged — the network is already in TIA as approved, nothing to write: Check (a fresh '
+              'export taken after the approval) moves it Approved → Signed → Checked')
+
+
+def _matching_ts(u):
+    """The export that showed u's "after" in TIA (its latest matching check), else its base export."""
+    return next((k['export_ts'] for k in reversed(u.get('checks') or []) if k.get('match') and k.get('export_ts')),
+                u['before'].get('export_ts'))
+
+
+def _reverse(u):
+    """The fields of the revert of edit u: before = u's "after", after = u's "before" (new network -> its deletion,
+    deleted network -> a new one at its place, added members -> their deletion and back, texts swapped)."""
+    ts, kind = _matching_ts(u), u.get('kind', 'network')
+    keep = {k: u[k] for k in ('block', 'block_kind', 'block_number', 'f', 'language') if k in u}
+    model = lambda m: {k: v for k, v in m.items() if k != 'export_ts'}
+    if kind == 'network':
+        r = dict(keep, kind='network', nw=u['nw'], title=u.get('title_after') or u['title'],
+                 comment_before=u.get('comment_after', u.get('comment_before') or ''),
+                 before=dict(u['after'], export_ts=ts), after=model(u['before']))
+        r.update({k: u.get(old) or '' for k, old in (('title_after', 'title'), ('comment_after', 'comment_before')) if k in u})
+    elif kind == 'new_network':
+        r = dict(keep, kind='delete_network', nw=u['nw'], title=u['title'], comment_before=u.get('comment') or '',
+                 before=dict(u['after'], export_ts=ts), gap=None)        # a new network has a title: the check uses it
+    elif kind == 'delete_network':
+        if not u['title']:
+            raise state.StateError('%s deleted an untitled network — a new network needs a title (the check finds it by '
+                                   'its title): propose it as a new network by hand' % u['id'], 400)
+        g = u.get('gap') or {}
+        r = dict(keep, kind='new_network', nw=u['nw'], after_nw=u['nw'] - 1, title=u['title'],
+                 after_title=(g.get('prev') or '') if g.get('between') == 1 else '', comment=u.get('comment_before') or '',
+                 after=model(u['before']), before={'export_ts': ts})
+    elif kind == 'interface':
+        iface = {k: [dict(m) for m in v] for k, v in u['before']['interface'].items()}
+        iface.setdefault(u['section'], []).extend(dict(m) for m in u['members'])
+        r = dict(keep, kind='delete_member', nw=None, title='', section=u['section'],
+                 members=[dict(m) for m in u['members']], before={'interface': iface, 'export_ts': ts})
+    elif kind == 'delete_member':
+        gone = {m['name'] for m in u['members']}
+        iface = {k: [m for m in v if not (k == u['section'] and m['name'] in gone)] for k, v in u['before']['interface'].items()}
+        r = dict(keep, kind='interface', nw=None, title='', section=u['section'], before={'interface': iface, 'export_ts': ts},
+                 members=[{k: m[k] for k in ('name', 'type', 'comment', 'initial') if m.get(k)} for m in u['members']])
+    elif kind == 'texts':
+        rows = []
+        for x in u['texts']:
+            y = {'nw': x['nw'], 'title': x.get('title_after', x['title']),
+                 'comment_before': x.get('comment_after', x['comment_before'])}
+            y.update({k: x.get(old) or '' for k, old in (('title_after', 'title'), ('comment_after', 'comment_before'))
+                      if k in x})
+            rows.append(y)
+        r = dict(keep, kind='texts', nw=None, title='', texts=rows, before={'export_ts': ts})
+    elif kind == 'tags':                              # a deleted tag cannot come back, renames need a fresh export as "before"
+        raise state.StateError('%s: a tags edit has no Revert — propose the old names / comments as a new tags edit from a '
+                               'fresh export (a deleted tag is created by hand in TIA)' % u['id'], 400)
+    else:
+        raise state.StateError('%s: an HMI screen edit has no Revert — propose the old screen as a new HMI edit' % u['id'], 400)
+    rows = r.get('texts') or [r]
+    if any(k in x and not x[k] for x in rows for k in ('title_after', 'comment_after')):
+        r['note_cleared'] = True                      # the Upload writes no empty title / comment
+    return r
+
+
+def _pending(s, key, ids):
+    """Edits that already revert / adopt one of ids and are not written yet -> ['U012 (Proposal)']."""
+    return ['%s (%s)' % (x['id'], x['state']) for x in s['edits'] if x.get(key) in ids
+            and state.rank(x['state']) < state.STATES.index('Signed')]
+
+
+def _follow_up(data, project, s, origin, made, by, key, link):
+    """Store the new edits made (revert / adopt) linked both ways: the new one has key = the original's id, the original
+    lists it under link and gets a history entry (same state) naming it."""
+    n, when = int(state.new_id(data)[1:]), state.now()
+    for i, (x, r) in enumerate(zip(origin, made)):
+        r.update(id='U%03d' % (n + i), project=project, author=by, time=when, state='Proposal', checks=[], **{key: x['id']},
+                 history=[{'state': 'Proposal', 'time': when, 'by': by, 'reason': '%s %s' % (key.replace('_', ' '), x['id'])}])
+        x.setdefault(link, []).append(r['id'])
+        x.setdefault('history', []).append({'state': x['state'], 'time': when, 'by': by, 'edit': r['id'],
+                                            'reason': '%s proposed: %s' % (link[:-1], r['id'])})
+        s['edits'].append(r)
+    state.save(data, project, s)
+
+
+def api_edit_revert(data, uid, body):
+    """POST /api/edits/<id>/revert {by?, round?, note?} (P8 a): a new Proposal per edit that writes back its "before" —
+    a group member reverts the whole group as a new group in reverse order. It goes the normal way (Proposal, editable →
+    Approved by a person → Upload → Signed → Checked → Uploaded); when it is Uploaded the original becomes Reverted."""
+    body = body if isinstance(body, dict) else {}
+    by = str(body.get('by') or 'editor')[:80]
+    with state.LOCK:
+        project, s, u = state.find(data, uid)
+        gid = (u.get('group') or {}).get('id')
+        members = sorted((x for x in s['edits'] if gid and (x.get('group') or {}).get('id') == gid),
+                         key=lambda x: x['group']['order']) or [u]
+        bad = ['%s (%s)' % (x['id'], x['state']) for x in members if x['state'] not in REVERTIBLE]
+        if bad:
+            raise state.StateError('Revert only of an edit in Uploaded, Tested or Tested NOK%s — not %s' % (
+                ' (the whole group %s)' % gid if gid else '', ', '.join(bad)))
+        busy = _pending(s, 'revert_of', {x['id'] for x in members})
+        if busy:
+            raise state.StateError('already being reverted by %s — continue with it, or delete it first' % ', '.join(busy))
+        origin = list(reversed(members))
+        made = [_reverse(x) for x in origin]
+        for x, r in zip(origin, made):
+            r.update(round=str(body.get('round') or x.get('round') or '—'), note=(
+                'Revert of %s (%s, uploaded %s)%s%s' % (x['id'], procedure.header(x), (x.get('uploaded') or {}).get('version') or '?',
+                ' — an empty title / comment is not written by the Upload: clear it by hand' if r.pop('note_cleared', None) else '',
+                ' · ' + str(body['note']) if body.get('note') else '')))
+        _follow_up(data, project, s, origin, made, by, 'revert_of', 'reverts')
+        if len(made) > 1:
+            g = members[0]['group']
+            api_group_create(data, dict({'edit_ids': [r['id'] for r in made], 'name': ('revert of %s %s' % (
+                gid, g.get('name') or '')).strip()[:200]}, **{k: g[k] for k in ('card', 'card_title') if g.get(k)}))
+    return {'project': project, 'edits': [state.find(data, r['id'])[2] for r in made]}
+
+
+def api_edit_adopt(root, data, uid, body):
+    """POST /api/edits/<id>/adopt {export_ts?, by?, round?, note?} (P8 b): the edit's network in the export (newest or
+    given) differs from its "after" (a change by hand in TIA) -> a new network Proposal: before = the edit's "after",
+    after = the network in TIA (editable). Unchanged after the approval nothing is written: Check with a fresh export moves it
+    Approved → Signed (reason "already in TIA (adopted)") → Checked; changed, it is uploaded as usual, its Upload checking
+    TIA against the network adopted (adopt_tia), not against "before"."""
+    body = body if isinstance(body, dict) else {}
+    by = str(body.get('by') or 'editor')[:80]
+    project, s, u = state.find(data, uid)
+    if u['state'] not in ADOPTABLE or u.get('kind', 'network') not in ('network', 'new_network'):
+        raise state.StateError('Adopt from TIA only for a network edit (or a new network) written to TIA (Signed … Tested '
+                               'NOK), not %s %s' % (u.get('kind', 'network'), u['state']))
+    t, b = _load(root, project, u['block'], str(body['export_ts']) if body.get('export_ts') else None)
+    n = _find_network(b['networks'], u)[0]
+    language = 'FBD' if fbd.is_fbd(u['after']) else 'LAD'
+    if n is None or n['language'] != language or 'elements' not in n:
+        raise state.StateError('the network of %s is not a readable %s network in the export %s' % (uid, language, t))
+    if (fbd.content_match(u['after'], n) if language == 'FBD' else diff.content_match(u['after'], n, ordered=True))[0]:
+        raise state.StateError('NW %d in the export %s is the "after" of %s — nothing to adopt (take a fresh snapshot after '
+                               'the change in TIA)' % (n['nw'], t, uid))
+    net = api_network(root, project, u['block'], n['nw'], t)
+    tia = _after_model(dict(_model(net), language=language), language)
+    r = {k: u[k] for k in ('block', 'block_kind', 'block_number') if k in u}
+    r.update(kind='network', nw=n['nw'], title=n['title'], comment_before=n['comment'] or '', language=net['language'],
+             f=bool(u.get('f') or net['f']), before=dict(u['after'], export_ts=t), after=tia,
+             adopt_tia=json.loads(json.dumps(tia)), round=str(body.get('round') or u.get('round') or '—'),
+             note='Adopted from TIA for %s (%s): NW %d of the export %s%s' % (
+                 uid, procedure.header(u), n['nw'], t, ' · ' + str(body['note']) if body.get('note') else ''))
+    with state.LOCK:
+        project, s, u = state.find(data, uid)
+        busy = _pending(s, 'adopt_of', {uid})
+        if busy:
+            raise state.StateError('already adopted by %s — continue with it, or delete it first' % ', '.join(busy))
+        _follow_up(data, project, s, [u], [r], by, 'adopt_of', 'adopts')
+    return state.find(data, r['id'])[2]
+
+
+def _adopted_unchanged(u):
+    """P8 b: an adopt edit whose "after" is still the network TIA had when it was adopted (no title / comment change)."""
+    if not u.get('adopt_tia') or 'title_after' in u or 'comment_after' in u:
+        return False
+    try:
+        return _matcher(u['after'], ordered=True)(_without_call_names(u['after']), _without_call_names(u['adopt_tia']))[0]
+    except Exception:
+        return False
+
+
+def _adopt_fresh(u, ts):
+    """An unchanged adopt edit's matching check moves it Approved → Signed only with an export taken after the approval."""
+    approved = next((h['time'] for h in reversed(u.get('history') or []) if h['state'] == 'Approved'), None)
+    return bool(_adopted_unchanged(u) and approved and TS.match(str(ts or '')) and _ts_time(ts) > approved)
+
+
+def _adopt_signed_by_check(u, target):
+    """PLCRuleSet §2: nothing is written for an adopt edit unchanged, so its Signed is only the export check's (evidence: a
+    fresh export after the approval, reason in the history) — never a state set through the API / MCP set_state."""
+    if target == 'Signed' and u['state'] != 'Signed' and _adopted_unchanged(u):
+        raise state.StateError('%s is %s — Signed only by the check of a fresh export taken after the approval (Check in '
+                               'TIA / run_check), not set by hand' % (u['id'], ADOPT_NOTE.split(' — ')[0]))
+
+
+def _as_written(u):
+    """The edit as the Upload sees it: an adopt edit changed after the approval is written over the network TIA had when
+    it was adopted (its "before" is the original edit's "after", which TIA no longer has)."""
+    return dict(u, before=dict(u['adopt_tia'], export_ts=u['before'].get('export_ts'))) if u.get('adopt_tia') else u
+
+
+def _follow_reverts(s, moved, by):
+    """P8 a: a revert edit that went Uploaded marks its original Reverted; one that steps back below Uploaded undoes it."""
+    for r in moved:
+        o = r.get('revert_of') and next((x for x in s['edits'] if x['id'] == r['revert_of']), None)
+        if not o:
+            continue
+        if r['state'] == 'Uploaded' and r.get('uploaded'):
+            state.mark_reverted(o, r, by)
+        elif state.rank(r['state']) < state.STATES.index('Uploaded'):
+            state.unmark_reverted(o, r, by)
 
 
 # ---------- HTTP routes ----------
@@ -3816,6 +4204,9 @@ ROUTES = [
     ('GET', E + '/procedure', lambda h, uid: api_procedure(h.data, uid, h.root_of(uid))),
     ('POST PUT', E + '/after', lambda h, uid: api_edit_after(h.data, uid, h._body(), h.root_of(uid))),
     ('POST', E + '/check-export', lambda h, uid: api_check_export(h.root_of(uid), h.data, uid, h._body())),
+    ('POST', E + '/revert', lambda h, uid: (api_edit_revert(h.data, uid, h._body()), 201)),
+    ('POST', E + '/adopt', lambda h, uid: (api_edit_adopt(h.root_of(uid), h.data, uid, h._body()), 201)),
+    ('POST', G + '/revert', lambda h, gid: (api_edit_revert(h.data, _group_members(h.data, gid)[2][0]['id'], h._body()), 201)),
     ('POST', E + '/upload', lambda h, uid: _demo_guard(h, uid) or api_upload(
         h.root_of(uid), h.data, uid, h.mcp, h.mcp_timeout, _portal(h), _compile_opt(h))),
     ('POST', E + '/check', lambda h, uid: _demo_guard(h, uid) or api_check(h.root_of(uid), h.data, uid, h.mcp, h.mcp_timeout)),

@@ -133,6 +133,8 @@ ul.select a { color: var(--text); text-decoration: none; } ul.select a:hover { c
 .s-Proposal { --sc: var(--s-Proposal); } .s-Approved { --sc: var(--s-Approved); } .s-Signed { --sc: var(--s-Signed); }
 .s-Checked { --sc: var(--s-Checked); } .s-Uploaded { --sc: var(--s-Uploaded); } .s-Tested { --sc: var(--s-Tested); } .s-Disapproved { --sc: var(--s-Disapproved); }
 .s-Tested.NOK { --sc: var(--s-Disapproved); }  /* P9: class "s-Tested NOK" of the state "Tested NOK" */
+.s-Reverted { --sc: var(--muted); }             /* P8: the revert edit of it is Uploaded */
+.fsafe { color: var(--deleted); font-weight: 700; }   /* answer 1 (A): a compile covered the safety program */
 .state { display: inline-flex; gap: 5px; align-items: center; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
          margin: 0 6px; border: 1px solid color-mix(in srgb, var(--sc) 60%, transparent); color: var(--sc);
          background: color-mix(in srgb, var(--sc) 12%, transparent); white-space: nowrap; line-height: 18px; }
@@ -786,7 +788,14 @@ async function showNetwork(project, block) {
 // Signed = written into the project (by hand / Upload through the Writer), Checked = Reader export matches the proposal (Check)
 const STATES = ['Proposal', 'Approved', 'Signed', 'Checked', 'Uploaded', 'Tested'];
 const NOK = 'Tested NOK';                                 // P9: beside Tested (the test on the machine failed)
-const stateRank = s => s === NOK ? STATES.indexOf('Tested') : STATES.indexOf(s);
+const stateRank = s => s === NOK || s === 'Reverted' ? STATES.indexOf('Tested') : STATES.indexOf(s);
+// P8: links of a revert / an adoption, both ways
+const linksHtml = u => {
+  const a = (t, ids) => ids && ids.length ? `${t} ${[].concat(ids).map(x => `<a href="?edit=${enc(x)}">${esc(x)}</a>`).join(', ')}` : '';
+  const r = u.reverted ? `<b>Reverted</b> by <a href="?edit=${enc(u.reverted.edit)}">${esc(u.reverted.edit)}</a> · uploaded ${esc(u.reverted.version)} · ${esc(u.reverted.time.replace('T', ' '))}` : '';
+  const all = [r, a('revert of', u.revert_of), a('adopted from TIA for', u.adopt_of), a('reverts:', u.reverts), a('adoptions from TIA:', u.adopts)].filter(x => x);
+  return all.length ? `<div class="group-of">${all.join(' · ')}</div>` : '';
+};
 
 async function showEdit(uid, error) {
   const d = await api(`/api/edits/${enc(uid)}?width=${canvasWidth()}`);
@@ -809,7 +818,7 @@ async function showEdit(uid, error) {
     `<div class="edit-head">` +
     editTitleHtml(u) +
     `<div class="header">${stateHtml(u)}${verText(u)}${d.errors.filter(c => !c.unverified).length ? `<span class="mark-errors">⚠ ${errorCount(d.errors.filter(c => !c.unverified).length, language)}</span> · ` : ''} round <b>${esc(u.round)}</b> · author <b>${esc(u.author)}</b> · ${esc(u.time.replace('T', ' '))}</div>` +
-    (u.note ? `<p class="comment">${esc(u.note)}</p>` : '') +
+    (u.note ? `<p class="comment">${esc(u.note)}</p>` : '') + linksHtml(u) +
     (u.group ? `<div class="group-of">Member ${u.group.order} of group <a href="?group=${enc(u.group.id)}">${esc(u.group.id)}${u.group.name ? ' · ' + esc(u.group.name) : ''}</a> — states, Upload and Check of the whole change are on the group page</div>` : '') +
     `<div class="buttons">` +
     (d.previous ? `<button data-state="${esc(d.previous)}" title="back to ${esc(d.previous)}">← ${esc(d.previous)}</button>` : '') +
@@ -817,7 +826,8 @@ async function showEdit(uid, error) {
     (d.next === 'Uploaded' ? versionInput(d.versions) : '') +
     (d.next ? `<button class="forward" data-state="${esc(d.next)}" ${btnChecked ? 'disabled title="Checked only after the latest export check matches (Check / Check export) — or check it in TIA yourself: Record a check by hand… → ✓ Match → Checked"' : ''}>${esc(d.next)} →</button>` : '') +
     `</div><div class="buttons">` +
-    (u.state === 'Approved' ? (u.f ? `<span class="fblock">⚠ F-block: change it by hand following the TIA steps below</span>`
+    (d.adopt_check ? `<button id="check" class="tia check" ${canTia ? '' : 'disabled'} title="${esc(d.upload_note)}">Check in TIA (adopted, nothing to write)</button>` :
+     u.state === 'Approved' ? (u.f ? `<span class="fblock">⚠ F-block: change it by hand following the TIA steps below</span>`
       : `<button id="upload" class="tia" ${canTia && !d.upload_note ? '' : 'disabled'} title="${esc(d.upload_note || (!canTia ? 'fill in the TIA settings for the project first'
           : u.kind === 'hmi_screen' ? 'TIAC_Writer sets the changed attributes and tag dynamizations of the screen items → Signed'
           : u.kind === 'tags' ? 'TIAC_Writer checks every tag in TIA first (as before, no safety tag, a deleted tag unused, new names free — nothing is written when one fails), then renames, sets comments and deletes → Signed'
@@ -826,6 +836,8 @@ async function showEdit(uid, error) {
         (d.upload_note ? `<span class="fblock">⚠ ${esc(d.upload_note)}</span>` : d.upload_via ? `<span class="hint">via ${esc(d.upload_via)}</span>` : '')) : '') +
     (u.state === 'Signed' ? `<button id="check" class="tia check" ${canTia ? '' : 'disabled'} title="${canTia ? 'TIAC_Reader exports it and compares it with the proposal; on a match → Checked' : 'fill in the TIA settings for the project first'}">Check in TIA</button>` : '') +
     (u.state === 'Proposal' ? (['interface', 'delete_network', 'delete_member', 'texts', 'tags'].includes(u.kind) ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
+    (d.can_revert ? `<button id="revert" title="a new proposal that writes back the state before this edit${u.group ? ' (the whole group, as a new group)' : ''}: you can change it, then approve and upload it as usual; when it is Uploaded this edit becomes Reverted">Revert…</button>` : '') +
+    (d.can_adopt ? `<button id="adopt" title="the network was changed by hand in TIA: a new proposal with the network as it is in the newest export (before = this edit's after) — approve it; unchanged, Check moves it on without a write">Adopt from TIA</button>` : '') +
     `<button id="del-edit" class="danger" title="removes the edit from the editor${u.group ? ' (it leaves its group)' : ''}; TIA is not touched">Delete edit${DELETABLE.includes(u.state) ? '' : ' (written to TIA)'}</button>` +
     `<span class="progress" id="progress"></span>` +
     `</div>` + disapproveHtml(u.state, u.disapproved) + testedNokHtml(u.state, u.tested_nok) +
@@ -850,6 +862,8 @@ async function showEdit(uid, error) {
       `<div><span class="${k.match ? 'ok' : 'bad'}">${k.match ? '✓ match' : '✗ mismatch'}</span> · ${esc(k.time.replace('T', ' '))} · export ${esc(k.export_ts || '?')}${k.note ? ' · ' + esc(k.note) : ''}</div>`).join('')
       : '<div class="hint">No check yet. After the change is in TIA, take a snapshot and press Check export (or Check) — Checked unlocks when the latest check is a match.</div>') + `</div></details>` +
     (u.writes && u.writes.length ? `<details class="panel checks writes" open><summary>Upload / Check steps <span class="sum">Writer, Reader</span></summary><div class="body">` + u.writes.map(z =>
+      (z.failsafe ? z.failsafe.map(x => `<div class="fsafe">⚠ ${esc(x)}</div>`).join('') : '') +
+      (z.failsafe_quiet ? z.failsafe_quiet.map(x => `<div style="color: var(--muted)">${esc(x)}</div>`).join('') : '') +
       `<div><span class="${z.ok ? 'ok' : 'bad'}">${z.ok ? '✓' : '✗'} ${esc(z.tool)}</span> · ${esc(z.time.replace('T', ' '))} · ${esc(z.message)}</div>` +
       `<ol>${(z.steps || []).map(k => `<li class="${k.ok ? '' : 'bad'}" title="${esc(k.message)}">${esc(k.step)}${k.ok ? '' : ': ' + esc(k.message)}</li>`).join('')}</ol>`).join('') + `</div></details>` : '') +
     `<details class="panel" id="procedure-panel" open hidden><summary>TIA steps <span class="sum">to make the same change by hand</span>` +
@@ -891,6 +905,12 @@ async function showEdit(uid, error) {
                      upload: $('tia-upload').value, save: $('tia-presave').checked ? '' : 'no'});
       await showEdit(uid);
     } catch (e) { await showEdit(uid, 'TIA settings: ' + e.message); }
+  };
+  for (const id of ['revert', 'adopt']) if ($(id)) $(id).onclick = async () => {     // P8
+    try {
+      const r = await api(`/api/edits/${enc(u.id)}/${id}`, 'POST', {by: 'user'});
+      location.href = `?edit=${enc(id === 'revert' ? r.edits[0].id : r.id)}`;
+    } catch (e) { await showEdit(uid, `${id === 'revert' ? 'Revert' : 'Adopt from TIA'}: ${e.message}`); }
   };
   if ($('tia-fixed')) $('tia-fixed').onclick = async () => {
     try { await api(`/api/state/tia/fixed?project=${enc(u.project)}`, 'POST', {by: 'user'}); await showEdit(uid); }
@@ -1028,6 +1048,7 @@ async function showGroup(gid, message) {
     (g.state === 'Approved' && !g.f ? `<button id="g-upload" class="tia" title="refused before any write when one member cannot be uploaded; then per block one import (interface, new networks, changes) and one compile, HMI members last">Upload group to TIA</button>` +
       `<button id="g-upload-nc" class="tia" title="for blocks CompileBlock cannot compile after a re-import: import through SimaticML without any compile → Signed &quot;waiting for Rebuild all&quot;; then Rebuild all in TIA">Upload without compile</button>` : '') +
     `<button id="g-check" title="export check of every member">Check export (all members)</button>` +
+    (['Uploaded', 'Tested', NOK].includes(g.state) ? `<button id="g-revert" title="a new group of proposals that writes back the state before every member, in reverse order — approve and upload it as usual; when a revert is Uploaded its member becomes Reverted">Revert group…</button>` : '') +
     `<button id="g-ungroup" title="the edits stay, each with its own state">Ungroup</button>` +
     `<button id="g-delete" class="danger" title="deletes the group and all its edits from the editor; TIA is not touched">Delete group and edits${wr ? ' (written to TIA)' : ''}</button>` +
     `<span class="progress" id="progress"></span></div>` +
@@ -1055,7 +1076,13 @@ async function showGroup(gid, message) {
     try { await api(`/api/edits/${enc(b.dataset.signed)}/state`, 'POST', {state: 'Signed', by: 'user (written by hand)'}); await showGroup(gid); }
     catch (e) { await showGroup(gid, e.message); }
   };
-  armDelete('g-ungroup', `/api/groups/${enc(gid)}`, () => { location.href = `?project=${enc(g.project)}`; }, 'Click again to ungroup');
+  if ($('g-revert')) $('g-revert').onclick = async () => {     // P8
+    try {
+      const r = await api(`/api/groups/${enc(gid)}/revert`, 'POST', {by: 'user'});
+      location.href = r.edits[0].group ? `?group=${enc(r.edits[0].group.id)}` : `?edit=${enc(r.edits[0].id)}`;
+    } catch (e) { await showGroup(gid, 'Revert: ' + e.message); }
+  };
+  armDelete('g-ungroup',`/api/groups/${enc(gid)}`, () => { location.href = `?project=${enc(g.project)}`; }, 'Click again to ungroup');
   armDelete('g-delete', `/api/groups/${enc(gid)}?edits=1${wr ? '&force=1' : ''}`, () => { location.href = `?project=${enc(g.project)}`; });
   const run = (id, path, text, done, body = {}) => { if ($(id)) $(id).onclick = async () => {
     for (const b of $('content').querySelectorAll('.buttons button')) b.disabled = true;

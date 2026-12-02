@@ -258,6 +258,25 @@ class TestTags(unittest.TestCase):
         self.assertEqual(self.req('GET', '/api/edits/' + u['id'])[1]['edit']['state'], 'Signed')
         self.assertEqual(self.req('GET', '/api/edits/' + net)[1]['edit']['state'], 'Approved')
 
+    def test_group_member_deletion_checked_before_the_tags_write(self):
+        """Answer 7 (round 18) in a group with a tags member written before the code: the cross-references are read
+        before the tags write — a refused deletion stops the whole group with nothing written."""
+        self.start()
+        for body in ({'kind': 'delete_network', 'nw': 5}, {'kind': 'delete_member', 'names': ['Speed']}):
+            s, m = self.req('POST', '/api/edits', dict(body, project=PROJECT, round='K18', block='FB_Conveyor'))
+            self.assertEqual(s, 201, m)
+        with open(os.path.join(self.tia, 'xref.json'), 'w', encoding='utf-8') as f:
+            json.dump({'FB_Conveyor': 'TIA Portal is not reachable'}, f)
+        u = self.edit([{'name': 'Horn', 'comment_after': 'Siren'}], approve=False)
+        self.req('POST', '/api/groups', {'edit_ids': [m['id'], u['id']]})
+        self.req('POST', '/api/groups/G001/state', {'state': 'Approved'})
+        s, r = self.req('POST', '/api/groups/G001/upload', {})
+        self.assertEqual(s, 409, r)
+        self.assertIn('NOTHING WAS WRITTEN', r['error'])
+        self.assertIn('cross-references could not be read', r['error'])
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.req('GET', '/api/edits/' + u['id'])[1]['edit']['state'], 'Approved')
+
     def test_mcp_propose_and_update(self):
         import mcp_server
         self.start()
