@@ -816,6 +816,36 @@ def add_members(text, section, members, cult=None):
     return text[:close.start()] + rows + nl + text[close.start():]
 
 
+def remove_members(text, section, names):
+    """D26 / P12: top-level members of `<Section Name=…>` removed (with their nested sections); a section left empty is
+    written `<Section Name="…" />` as TIA exports it. Every name must be there."""
+    top = re.search(r'<Sections xmlns="http://www\.siemens\.com/automation/Openness/SW/Interface/v\d+">', text)
+    first = re.compile(r'^([ \t]*)<Section Name=', re.M).search(text, top.end()) if top else None
+    if not first:
+        raise XmlError('the export has no block interface')
+    ind = first.group(1)
+    s = re.compile(r'^%s<Section Name="%s">[ \t]*\r?\n' % (ind, re.escape(section)), re.M).search(text, top.end())
+    close = re.compile(r'^%s</Section>' % ind, re.M).search(text, s.end()) if s else None
+    if not close:
+        raise XmlError('the block interface has no members in section %s' % section)
+    body = text[s.end():close.start()]
+    for name in names:
+        m = re.compile(r'^(%s  )<Member Name="%s"(?: [^>]*?)?(?: />|>.*?^\1</Member>)[ \t]*\r?\n' % (ind, re.escape(esc(name))),
+                       re.M | re.S).search(body)
+        if not m:
+            raise XmlError('member %s is not in section %s of the export' % (name, section))
+        body = body[:m.start()] + body[m.end():]
+    if body.strip():
+        return text[:s.end()] + body + text[close.start():]
+    return text[:s.start()] + '%s<Section Name="%s" />' % (ind, section) + text[close.end():]
+
+
+def local_uses(text):
+    """Names of the local members (first component) the networks of a block export use: accesses and multi-instances."""
+    return {_unesc(x) for x in re.findall(r'<(?:Access|Instance) Scope="LocalVariable"[^>]*>\s*(?:<Symbol[^>]*>\s*)?'
+                                          r'<Component Name="([^"]+)"', text)}
+
+
 def edit_block(text, edits, find_network, call_params=None):
     """Apply the edits of one block (interface -> new networks -> changes, the Upload order) to its XML export -> new text.
     find_network(networks, edit) -> the network or None (by title, else by number, as for documents). Raises XmlError."""
@@ -829,6 +859,12 @@ def edit_block(text, edits, find_network, call_params=None):
         if u.get('kind') == 'interface':
             text = add_members(text, u['section'], u['members'], cult)
             notes.append('%s: %d member(s) added to %s' % (u['id'], len(u['members']), u['section']))
+    gone = {}                                                 # D26 / P12: deleted members (name -> edit id)
+    for u in edits:
+        if u.get('kind') == 'delete_member':
+            text = remove_members(text, u['section'], [m['name'] for m in u['members']])
+            gone.update({m['name'].lower(): u['id'] for m in u['members']})
+            notes.append('%s: %d member(s) deleted from %s' % (u['id'], len(u['members']), u['section']))
     found = list(CU.finditer(text))
     cus = [m.group(0)[len(m.group(1)):] for m in found]
     if found:
@@ -896,6 +932,31 @@ def edit_block(text, edits, find_network, call_params=None):
         if u.get('title_after') or u.get('comment_after'):
             notes.append('%s: NW %d texts set' % (u['id'], n['nw']))
         cus[n['nw'] - 1] = cu
+    for u in [u for u in edits if u.get('kind') == 'texts']:  # P13: the texts of many networks
+        for r in u['texts']:
+            n = find_network(nets(), {'kind': 'network', 'title': r['title'], 'nw': r['nw'] + sum(1 for a in inserted if a < r['nw'])})
+            if n is None or n['title'] != r['title']:
+                raise XmlError('NW %d ("%s") is not in the exported block%s — the networks moved, propose again' % (
+                    r['nw'], r['title'], '' if n is None else ' (there NW %d is "%s")' % (n['nw'], n['title'])))
+            cu = cus[n['nw'] - 1]
+            if r.get('title_after'):
+                cu = _set_text(cu, 'Title', r['title_after'], cult)
+            if r.get('comment_after'):
+                cu = _set_text(cu, 'Comment', r['comment_after'], cult)
+            cus[n['nw'] - 1] = cu
+        notes.append('%s: texts of %d network(s) set' % (u['id'], len(u['texts'])))
+    # D26 / P12: deleted networks, the highest first (a deletion moves only the networks after it)
+    for u in sorted([u for u in edits if u.get('kind') == 'delete_network'], key=lambda u: -u['nw']):
+        n = find_network(nets(), dict(u, nw=u['nw'] + sum(1 for a in inserted if a < u['nw'])))
+        if n is None or n['title'] != u['title']:
+            raise XmlError('NW %d ("%s") is not in the exported block — the networks moved, propose again' % (u['nw'], u['title']))
+        language = 'FBD' if u['before'].get('language') == 'FBD' else 'LAD'
+        before = flgnet(u['before'], call_params)
+        if n['language'] != language or graph(n['flgnet']) != graph(before):
+            raise XmlError('NW %d "%s" in the project is not the network the proposal deletes (it changed since the proposal) '
+                           '— propose the deletion again from a fresh snapshot' % (n['nw'], n['title']))
+        cus.pop(n['nw'] - 1)
+        notes.append('%s: NW %d "%s" deleted' % (u['id'], n['nw'], n['title']))
     if found:
         text = text[:span[0]] + sep.join(cus) + text[span[1]:]
     elif cus:                                                 # before the block title, which keeps its own line
@@ -903,6 +964,11 @@ def edit_block(text, edits, find_network, call_params=None):
     for n in networks(text):
         if n['flgnet']:
             check_flgnet(n['flgnet'])
+    if gone:                                                  # a deleted member the networks still use: refused
+        used = [(i, x) for i, m in enumerate(CU.finditer(text), 1) for x in local_uses(m.group(0)) if x.lower() in gone]
+        if used:
+            raise XmlError('the block still uses the deleted member(s) %s — change those networks in the same Upload first' %
+                           ', '.join('#%s (NW %d, %s)' % (x, nw, gone[x.lower()]) for nw, x in used))
     _doc(text)                                                # well-formed
     return text, notes
 

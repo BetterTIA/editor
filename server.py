@@ -406,8 +406,14 @@ def _section(v):
 
 
 def _interface_rows(u):
-    """before = the export's interface, after = the same with the edit's members appended (added: true)."""
+    """before = the export's interface, after = the same with the edit's members appended (added: true); a deletion
+    (D26 / P12): the deleted members marked removed in "before" and left out of "after"."""
     before = u['before']['interface']
+    if u.get('kind') == 'delete_member':
+        gone = {m['name'] for m in u['members']}
+        mark = lambda k, v: [dict(m, removed=True) if k == u['section'] and m['name'] in gone else m for m in v]
+        return {'section': u['section'], 'before': {k: mark(k, v) for k, v in before.items()},
+                'after': {k: [m for m in v if not (k == u['section'] and m['name'] in gone)] for k, v in before.items()}}
     after = {k: [dict(m) for m in v] for k, v in before.items()}
     after.setdefault(u['section'], []).extend(dict(m, added=True) for m in u['members'])
     return {'section': u['section'], 'before': before, 'after': after}
@@ -514,6 +520,129 @@ def _texts_after(u, body):
             u.pop(k, None)
 
 
+def _new_delete_network(root, project, block, body):
+    """D26 / P12: delete network nw ("before" -> nothing); the networks after it move up by one."""
+    try:
+        nw = int(body.get('nw'))
+    except (TypeError, ValueError):
+        raise state.StateError('nw: the number of the network to delete', 400)
+    net = api_network(root, project, block, nw)
+    if not (net['language'] == 'LAD' or net['language'] == 'FBD' and net.get('signals') is not None):
+        raise state.StateError('deleting a network only for LAD or FBD networks (this one is %s)' % (net['language'] or '?'), 400)
+    titles = [n['title'] for n in api_block(root, project, block, net['ts'])['networks']]
+    if net['title'] and titles.count(net['title']) > 1:
+        raise state.StateError('the title "%s" occurs %d× in the block — the export check finds the network by its title, '
+                               'make it unique first' % (net['title'], titles.count(net['title'])), 400)
+    return {'block': net['file'], 'nw': nw, 'title': net['title'], 'comment_before': net['comment'] or '',
+            'language': net['language'], 'f_net': net.get('f'), 'before': dict(_model(net), export_ts=net['ts']),
+            'gap': _gap(titles, nw - 1)}
+
+
+def _gap(titles, i):
+    """An untitled network is found again only by its neighbours: the nearest titled networks around index i and how many
+    networks lie between them (the deleted one included)."""
+    a = next((j for j in range(i - 1, -1, -1) if titles[j]), -1)
+    b = next((j for j in range(i + 1, len(titles)) if titles[j]), len(titles))
+    return {'prev': titles[a] if a >= 0 else None, 'next': titles[b] if b < len(titles) else None, 'between': b - a - 1}
+
+
+MEMBER_USE = r'#(?:"%s"|%s)(?![\w"])'
+
+
+def _member_uses(text, b, names):
+    """{name: ['NW n', ...]}: where the block's code (its networks, or the SCL body) uses #name, from the export text."""
+    parts = [('NW %d' % n['nw'], n['text']) for n in b['networks']]
+    if not parts:
+        m = re.search(r'^[ \t]*BEGIN[ \t]*$', text, re.M)
+        parts = [('the block code', text[m.end():])] if m else []
+    res = {}
+    for name in names:
+        rx = re.compile(MEMBER_USE % (re.escape(name), re.escape(name)), re.I)
+        hit = [w for w, x in parts if rx.search(x)]
+        if hit:
+            res[name] = hit
+    return res
+
+
+def _new_delete_member(root, project, block, body, data=None):
+    """D26 / P12: delete interface members (one section) — refused while the block's networks use them, except networks
+    that a pending edit of the block deletes or replaces without the member."""
+    names = body.get('names')
+    if not isinstance(names, list) or not names or not all(isinstance(x, str) and re.fullmatch(r'[A-Za-z_]\w{0,127}', x)
+                                                           for x in names) or len({x.lower() for x in names}) != len(names):
+        raise state.StateError('names: the interface members to delete, e.g. ["Aux", "OldTimer"] — at least one, each once', 400)
+    t, iface = block_interface(root, project, block)
+    _, fpath, _ = find_block(root, project, block, t)
+    b = s7dcl.load_block(fpath)
+    if b['kind'] not in ('FB', 'FC', 'OB'):
+        raise state.StateError('interface edits are for FB, FC and OB blocks (this one is %s)' % b['kind'], 400)
+    where = {m['name'].lower(): (sec, m) for sec, v in iface.items() for m in v}
+    missing = [x for x in names if x.lower() not in where]
+    if missing:
+        raise state.StateError('not in the block interface: %s' % ', '.join(missing), 400)
+    sections = {where[x.lower()][0] for x in names}
+    if len(sections) > 1:
+        raise state.StateError('one section per edit (the members are in %s) — propose one edit per section' % ', '.join(
+            sorted(sections)), 400)
+    gone = [where[x.lower()][1]['name'] for x in names]
+    uses = _member_uses(s7dcl.read(fpath), b, gone)
+    pending = [x for x in state.load(data, project)['edits'] if x['block'] == block and x['state'] in DELETABLE] if data else []
+    free = {x['nw'] for x in pending if x.get('kind') == 'delete_network'}
+    for name in list(uses):                           # networks a pending edit deletes, or replaces without the member
+        rest = [w for w in uses[name] if not (w.startswith('NW ') and (int(w[3:]) in free or any(
+            x.get('kind', 'network') == 'network' and x['nw'] == int(w[3:]) and name.lower() not in
+            {o.lower() for o in _local_operands(x.get('after'))} for x in pending)))]
+        if rest:
+            uses[name] = rest
+        else:
+            del uses[name]
+    if uses:
+        raise state.StateError('the block still uses %s — change those networks first (or in the same group), then delete '
+                               'the member' % '; '.join('#%s in %s' % (k, ', '.join(v)) for k, v in uses.items()), 400)
+    return {'block': block, 'nw': None, 'title': '', 'section': sections.pop(),
+            'members': [dict(where[x.lower()][1]) for x in names], 'before': {'interface': iface, 'export_ts': t}, '_block': b}
+
+
+def _new_texts(root, project, block, body, ts=None):
+    """P13: titles / comments of many networks of one block: texts [{nw, title_after?, comment_after?}]."""
+    t, b = _load(root, project, block, ts)
+    rows_in = body.get('texts')
+    if not isinstance(rows_in, list) or not rows_in:
+        raise state.StateError('texts: [{nw, title_after?, comment_after?}] — at least one network', 400)
+    rows, seen = [], set()
+    for x in rows_in:
+        try:
+            nw = int(x.get('nw'))
+        except (AttributeError, TypeError, ValueError):
+            raise state.StateError('texts: every item needs nw (the network number)', 400)
+        if not 1 <= nw <= len(b['networks']) or nw in seen:
+            raise state.StateError('texts: NW %d is %s' % (nw, 'twice in the edit' if nw in seen else
+                                                          'not in the block (it has %d networks)' % len(b['networks'])), 400)
+        seen.add(nw)
+        n = b['networks'][nw - 1]
+        r = {'nw': nw, 'title': n['title'], 'comment_before': n['comment'] or ''}
+        _texts_after(r, x)
+        if 'title_after' not in r and 'comment_after' not in r:
+            raise state.StateError('texts: NW %d — no new title or comment (or the same as in the export)' % nw, 400)
+        rows.append(r)
+    final = {r['nw']: r.get('title_after', r['title']) for r in rows}
+    titles = [final.get(n['nw'], n['title']) for n in b['networks']]
+    dup = sorted({final[k] for k in final if final[k] and titles.count(final[k]) > 1})
+    if dup:
+        raise state.StateError('the network titles must stay unique in the block (the export check finds a network by its '
+                               'title): %s' % ', '.join('"%s"' % x for x in dup), 400)
+    return {'block': block, 'nw': None, 'title': '', 'texts': rows, 'before': {'export_ts': t}, '_block': b}
+
+
+def _text_rows(u):
+    """P13: [{nw, title, title_after?, comment_before, comment_after?}] of an edit's network text changes (texts / network)."""
+    if u.get('kind') == 'texts':
+        return u['texts']
+    if u.get('kind', 'network') == 'network' and ('title_after' in u or 'comment_after' in u):
+        return [{k: u[k] for k in ('nw', 'title', 'title_after', 'comment_before', 'comment_after') if k in u}]
+    return []
+
+
 def api_edit_create(root, data, body):
     if not isinstance(body, dict):
         raise state.StateError('the body must be a JSON object', 400)
@@ -522,8 +651,9 @@ def api_edit_create(root, data, body):
     if kind not in state.KINDS:
         raise state.StateError('kind must be one of %s' % ', '.join(state.KINDS), 400)
     state._file(data, project)                      # checks --data and the project name
-    u = {'interface': _new_interface, 'network': _new_change, 'new_network': _new_net, 'hmi_screen': _new_hmi}[kind](
-        root, project, block, body)
+    u = {'interface': _new_interface, 'network': _new_change, 'new_network': _new_net, 'hmi_screen': _new_hmi,
+         'delete_network': _new_delete_network, 'texts': _new_texts,
+         'delete_member': lambda *a: _new_delete_member(*a, data=data)}[kind](root, project, block, body)
     b = u.pop('_block', None) or _load(root, project, u['block'])[1]
     f = bool(u.pop('f_net', None) or b['attributes'].get('S7_Safety') == 'TRUE' or body.get('f'))
     when, by = state.now(), str(body.get('by') or 'editor')[:80]
@@ -851,9 +981,30 @@ def _diff_drawing(before, after, width=0):
         P = {p['id']: p for p in before['elements']}
         warnings.append('Deleted (no place in the drawing): %s' % ', '.join(
             '%s %s' % (P[i]['type'], P[i].get('operand') or P[i].get('name') or '') for i in unplaced))
+    warnings += _deleted_branches(before, after)
     return {'elements': elements, 'rungs': rungs, 'layout': lay, 'drawing': drawing, 'diff': marks,
             'warnings': warnings,
             'pin_diff': diff.box_pin_changes(before, after, {i for i, z in changes.items() if z == 'changed'})}
+
+
+def _deleted_branches(before, after):
+    """D21: parallel branches of "before" (a rung that starts on a wire or closes into one) none of whose elements is on a
+    branch of "after", when "after" has fewer branches -> warnings. The drawing shows such elements as deleted ones in
+    series (or not at all); the warning says a whole branch went."""
+    def branches(m):
+        return [r for r in m.get('rungs') or [] if r['from'] != 'powerrail' or r.get('to')]
+    a, b = branches(before), branches(after)
+    if len(b) >= len(a):
+        return []
+    P = {p['id']: p for p in before.get('elements', [])}
+    kept = {i for r in b for i in r['path']}
+    res = []
+    for r in a:
+        ids = [i for i in r['path'] if i in P]
+        if not kept & set(ids):
+            res.append('Parallel branch deleted: %s' % (' – '.join(diff._description(P[i]) for i in ids) or
+                                                         'an empty branch (a wire bypass)'))
+    return res or ['%d parallel branch(es) fewer than before — check the drawing' % (len(a) - len(b))]
 
 
 def _diff_drawing_fbd(before, after, changes, deleted, width):
@@ -896,8 +1047,15 @@ def _validate(after, f=False, root=None, project=None, before=None):
 def api_edit_detail(data, uid, width=0, root=None):
     """Change + "after" drawing with the diff, LAD rule errors, state transitions."""
     _, s, u = state.find(data, uid)
-    if u.get('kind') == 'interface':
+    if u.get('kind') in ('interface', 'delete_member'):
         res = {'interface': _interface_rows(u), 'diff': {}, 'drawing': None, 'elements': [], 'rungs': [], 'warnings': []}
+    elif u.get('kind') == 'texts':
+        res = {'diff': {}, 'drawing': None, 'elements': [], 'rungs': [], 'warnings': []}
+    elif u.get('kind') == 'delete_network':                 # "before -> nothing": the network drawn, every element deleted
+        res = _diff_drawing(u['before'], u['before'], width)
+        res['diff'] = {p['id']: 'deleted' for p in u['before']['elements']}
+        res['warnings'].append('NW %d "%s" is deleted — the networks after it move up by one (NW %d → NW %d …)' % (
+            u['nw'], u['title'], u['nw'] + 1, u['nw']))
     elif u.get('kind') == 'hmi_screen':
         b = u['before'].get('screen')
         c = hmi.compare(b, u['after'])
@@ -914,6 +1072,8 @@ def api_edit_detail(data, uid, width=0, root=None):
         if 'title_after' in u or 'comment_after' in u:
             res['texts'] = {k: [u.get(old) or '', u.get(k, u.get(old) or '')]
                             for k, old in (('title_after', 'title'), ('comment_after', 'comment_before')) if k in u}
+    if _text_rows(u):                                 # P13: network · title before → after · comment before → after
+        res['texts_table'] = _text_rows(u)
     why = root and u.get('kind') != 'hmi_screen' and xml_reason(root, u, s.get('tia'))
     try:
         refused = root and u.get('kind') not in ('hmi_screen', 'interface') and xml_refused(root, u)
@@ -928,7 +1088,11 @@ def api_edit_detail(data, uid, width=0, root=None):
             'this edit goes that way (%s), so Upload refuses it: make the change by hand (TIA steps)' % why) if why else (
             'it goes through documents alone, but not in a group with a new network, an OB or a GRAPH block, with the TIA '
             'setting "every Upload through SimaticML" or with an Upload without CompileBlock')))
-    if _reorder_only(u):                              # D24: refused by the Upload before any write
+    nw_ = _not_writable(u)
+    if nw_:                                           # D28: refused by the Upload before any write
+        res['warnings'].insert(0, 'Upload cannot write this edit: %s' % nw_)
+        res['upload_note'] = nw_
+    elif _reorder_only(u):                            # D24: refused by the Upload before any write
         res['upload_note'] = REORDER_ONLY
     elif refused and why:
         res['upload_note'] = 'Upload through SimaticML (%s) refused — %s; make the change by hand (TIA steps)' % (why, refused)
@@ -1038,9 +1202,19 @@ def _norm_type(t):
 
 
 def _check_interface(root, data, uid, u, body):
-    """Interface edit: every member is in its section of the export with the same type (order does not matter)."""
+    """Interface edit: every member is in its section of the export with the same type (order does not matter); a member
+    deletion (D26 / P12): none of them is in the export any more."""
     t, iface = block_interface(root, u['project'], u['block'], str(body['export_ts']) if body.get('export_ts') else None)
     diffs = []
+    if u.get('kind') == 'delete_member':
+        left = ['%s (%s)' % (x['name'], sec) for sec, v in iface.items() for x in v
+                if x['name'].lower() in {m['name'].lower() for m in u['members']}]
+        diffs = ['still in the export: %s' % ', '.join(left)] if left else []
+        note = 'export = proposal (%d member(s) deleted from %s)' % (len(u['members']), u['section']) if not diffs else \
+            'MISMATCH: %s' % '; '.join(diffs)
+        u = api_add_check(data, {'edit_id': uid, 'match': not diffs, 'export_ts': t, 'note': note, 'by': body.get('by')},
+                          advance=True)
+        return {'match': not diffs, 'export_ts': t, 'nw_export': None, 'note': note, 'diffs': diffs, 'edit': u}
     for m in u['members']:
         where = {sec: x for sec, v in iface.items() for x in v if x['name'].lower() == m['name'].lower()}
         if not where:
@@ -1065,7 +1239,7 @@ def api_check_export(root, data, uid, body, batch=None):
     if not isinstance(body, dict):
         raise state.StateError('the body must be a JSON object', 400)
     _, _, u = state.find(data, uid)
-    if u.get('kind') == 'interface':
+    if u.get('kind') in ('interface', 'delete_member'):
         return _check_interface(root, data, uid, u, body)
     if u.get('kind') == 'hmi_screen':
         return _check_hmi(root, data, uid, u, body)
@@ -1074,6 +1248,9 @@ def api_check_export(root, data, uid, body, batch=None):
     if key not in blocks:
         blocks[key] = _load(*key)
     t, b = blocks[key]
+    if u.get('kind') in ('delete_network', 'texts'):
+        match, diffs = (_deleted_match if u['kind'] == 'delete_network' else _texts_match)(b['networks'], u)
+        return _export_check(data, uid, u, body, batch, match, diffs, [], t, None)
     n, cand = _find_network(b['networks'], u)
     notes, new, language = [], u.get('kind') == 'new_network', 'FBD' if fbd.is_fbd(u['after']) else 'LAD'
     if new and n:                                     # a new network is found only by its title; its number is a note
@@ -1099,6 +1276,11 @@ def api_check_export(root, data, uid, body, batch=None):
             if k in u and _lines(have) != _lines(u[k]):
                 match = False
                 diffs = diffs + ['%s in the export "%s", the proposal "%s"' % (what, have, u[k])]
+    return _export_check(data, uid, u, body, batch, match, diffs, notes, t, n)
+
+
+def _export_check(data, uid, u, body, batch, match, diffs, notes, t, n):
+    """The check record of api_check_export (or left for the batch)."""
     if t == u['before'].get('export_ts'):
         notes.append('note: the export is the same as before the change')
     note = ('export = proposal' if match else 'MISMATCH: %s' % '; '.join(diffs)) + ''.join(' · ' + x for x in notes)
@@ -1109,6 +1291,41 @@ def api_check_export(root, data, uid, body, batch=None):
         batch['checks'].append(check)
     return {'match': match, 'export_ts': t, 'nw_export': n['nw'] if n else None, 'note': note,
             'diffs': diffs, 'edit': u}
+
+
+def _deleted_match(networks, u):
+    """D26 / P12: the deleted network is not in the export — by its title, an untitled one by the count of networks between
+    its titled neighbours."""
+    titles = [n['title'] for n in networks]
+    if u['title']:
+        k = titles.count(u['title'])
+        return not k, ['NW "%s" is still in the export (NW %s)' % (u['title'], ', '.join(
+            str(n['nw']) for n in networks if n['title'] == u['title']))] if k else []
+    g = u['gap']
+    try:
+        a = titles.index(g['prev']) if g['prev'] else -1
+        b = titles.index(g['next'], a + 1) if g['next'] else len(titles)
+    except ValueError:
+        return False, ['the networks around the deleted one ("%s" … "%s") are not in the export in that order' % (
+            g['prev'] or '(start)', g['next'] or '(end)')]
+    if b - a - 1 != g['between'] - 1:
+        return False, ['%d network(s) between "%s" and "%s" in the export, %d expected after the deletion' % (
+            b - a - 1, g['prev'] or '(start)', g['next'] or '(end)', g['between'] - 1)]
+    return True, []
+
+
+def _texts_match(networks, u):
+    """P13: every network of the edit has the new title / comment in the export."""
+    diffs = []
+    for r in u['texts']:
+        n = _find_network(networks, dict(r, kind='network'))[0]
+        if n is None:
+            diffs.append('NW %d ("%s") is not in the export' % (r['nw'], r.get('title_after') or r['title']))
+            continue
+        for k, have, what in (('title_after', n['title'], 'title'), ('comment_after', n.get('comment') or '', 'comment')):
+            if k in r and _lines(have) != _lines(r[k]):
+                diffs.append('NW %d %s in the export "%s", the proposal "%s"' % (n['nw'], what, have, r[k]))
+    return not diffs, diffs
 
 
 def _find_network(networks, u):
@@ -1158,6 +1375,8 @@ def api_edit_after(data, uid, body, root=None):
                 u['section'] = _section(body['section'])
             if body.get('members') is not None:
                 u['members'] = _members(body['members'], [m['name'] for v in u['before']['interface'].values() for m in v])
+        elif u.get('kind', 'network') not in ('network', 'new_network'):
+            pass                                      # deletions and texts edits: no "after" model (texts below)
         elif body.get('after') is not None or u.get('kind') == 'network' and not (
                 body.get('title_after') is not None or body.get('comment_after') is not None):
             if body.get('after') is None:
@@ -1168,6 +1387,8 @@ def api_edit_after(data, uid, body, root=None):
             u['after'] = after
         if u.get('kind') == 'network':
             _texts_after(u, body)
+        if u.get('kind') == 'texts' and body.get('texts') is not None:
+            u['texts'] = _new_texts(root, u['project'], u['block'], body, u['before']['export_ts'])['texts']
         if u.get('kind') == 'new_network':
             if body.get('title') is not None:
                 u['title'] = _text(body['title'], 'title', required=True)
@@ -1297,6 +1518,8 @@ def _replace_in_file(file, u):
     b = s7dcl.load_block(file)
     if b['attributes'].get('S7_Safety') == 'TRUE':
         raise s7dcl_write.WriteError('the block is an F-block (S7_Safety) — Upload is for non-safety blocks only, change it by hand')
+    if u.get('kind') in SIMATICML_ONLY:
+        raise s7dcl_write.WriteError('%s — not through documents' % SIMATICML_ONLY[u['kind']])
     if u.get('kind') == 'interface':
         return _add_members_in_file(file, bom, text, u)
     if u.get('kind') == 'new_network':
@@ -1418,6 +1641,11 @@ def _graph_blocks(root, project, names):
     return res
 
 
+SIMATICML_ONLY = {'delete_network': 'deleting a network: written through SimaticML only',
+                  'delete_member': 'deleting interface members: written through SimaticML only',
+                  'texts': 'network titles / comments of many networks: written through SimaticML only'}
+
+
 def xml_reason(root, u, tia=None):
     """E4 / E5 / E7: why the edit is written through SimaticML (ExportXmlBlock → edit → ImportXmlBlock) instead of documents
     -> text, else None. ImportFromDocuments loses an OB's event class and number, fails for an FB with GRAPH (also as a
@@ -1435,6 +1663,8 @@ def xml_reason(root, u, tia=None):
         return 'block with GRAPH (%s): importing documents fails for it' % (', '.join(hit) or 'the block itself')
     if u.get('kind') == 'new_network':
         return 'new network: importing documents fails for it'
+    if u.get('kind') in SIMATICML_ONLY:
+        return SIMATICML_ONLY[u['kind']]
     nested = u.get('kind', 'network') == 'network' and s7dcl_write.nested_or(u.get('after') or {})
     if nested:                                        # D15
         return '%s: importing documents fails for it ("Creation of OR gate failed with END_RUNG")' % nested
@@ -1473,12 +1703,14 @@ def _call_params(root, project, xml_text=''):
 
 
 def xml_refused(root, u):
-    """What the XML way cannot write of the edit (checked before any write) -> text, else None."""
-    if u.get('kind') == 'interface':
+    """What the XML way cannot write of the edit (checked before any write) -> text, else None. A network deletion needs its
+    "before" (the graph that must still be in TIA)."""
+    if u.get('kind') in ('interface', 'delete_member', 'texts'):
         return None
     known = _call_params(root, u['project'])
     cp = lambda name, kind: known(name, kind) or 'any'        # the export's CallInfo decides at Upload, before the import
-    for m in ([u['before']] if u.get('kind', 'network') == 'network' else []) + [u['after']]:
+    for m in [u['before']] if u.get('kind') == 'delete_network' else \
+            ([u['before']] if u.get('kind', 'network') == 'network' else []) + [u['after']]:
         why = simaticml.unsupported(m, cp)
         if why:
             return why
@@ -1548,6 +1780,35 @@ def _unsafe_check(data, project, s, mcp, timeout, portal):
             '%snot known: %s' % ('; ' if bad else '', ', '.join(unknown))) if unknown else '')
     return (' · CHECKED IN TIA NOW: the marked block(s) %s are consistent. If TIA was fixed (Rebuild all, or closed without '
             'saving), confirm "TIA is fixed" — the editor does not clear the mark by itself' % ', '.join(found))
+
+
+MATH_BOXES = {'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'NEG', 'ABS', 'INC', 'DEC', 'CALCULATE', 'EXPT', 'SQR', 'SQRT'}
+
+
+def _not_writable(u):
+    """D28: a network shape neither Upload way writes (in operation the generator refused it or the import failed) ->
+    the rule as text, else None: a PID_… technology instruction, or a math box on a parallel branch that closes into another
+    rung. Only when the edit writes the network (a change of its logic, a new network) — a title / comment change does not."""
+    kind = u.get('kind', 'network')
+    if kind not in ('network', 'new_network') or not isinstance(u.get('after'), dict):
+        return None
+    try:
+        if kind == 'network' and _matcher(u['after'])(_without_call_names(u['after']), _without_call_names(u['before']))[0]:
+            return None
+    except Exception:                                 # a model the comparison cannot read: the Upload's own checks decide
+        return None
+    P = {p['id']: p for p in u['after'].get('elements') or []}
+    pid = sorted({p['name'] for p in P.values() if str(p.get('name') or '').upper().startswith('PID_')})
+    if pid:
+        return ('D28: the network has the technology instruction %s — the editor writes no PID_… box (SimaticML does not '
+                'know it, a documents import of it fails); make the change by hand in TIA (TIA steps)' % ', '.join(pid))
+    for r in u['after'].get('rungs') or []:
+        box = [P[i]['name'] for i in r['path'] if i in P and str(P[i].get('name') or '').upper() in MATH_BOXES]
+        if box and r.get('to'):
+            return ('D28: math box %s on a parallel branch that closes into another rung — the Upload does not write it '
+                    '(the import of this shape failed); move the box onto its own rung or make the change by hand in TIA'
+                    % ', '.join(box))
+    return None
 
 
 REORDER_ONLY = 'TIA import does not apply a pure rung reorder — propose the new order as a separate network'
@@ -1757,6 +2018,9 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
     -> {ok, message, write, edits}"""
     project = members[0]['project']
     order = sorted(members, key=lambda u: (UPLOAD_ORDER.get(u.get('kind', 'network'), 2), (u.get('group') or {}).get('order', 0)))
+    cannot = ['%s: %s' % (u['id'], r) for u in order for r in [_not_writable(u)] if r]
+    if cannot:                                        # D28: before the first write
+        raise state.StateError('Upload refused before any write — NOTHING WAS WRITTEN. %s' % '; '.join(cannot))
     if why:
         refused = ['%s: %s' % (u['id'], r) for u in order for r in [xml_refused(root, u)] if r]
         if refused:                                   # before the first write
@@ -2840,7 +3104,8 @@ def api_compare_exports(root, project, a, b, block=None, detail='', data=None):
 
 # ---------- groups of edits (E5): one change made of several edits, written and checked together ----------
 
-UPLOAD_ORDER = {'interface': 0, 'new_network': 1, 'network': 2}      # members first declare, then insert, then change
+# members first declare, then insert, then change; deletions last (a network change may drop the last use of a member)
+UPLOAD_ORDER = {'interface': 0, 'new_network': 1, 'network': 2, 'texts': 2, 'delete_network': 3, 'delete_member': 4}
 
 
 def _insert_key(u):
@@ -2875,6 +3140,7 @@ def _group_view(project, gid, members):
                       'where': procedure.header(u), 'state': u['state'], 'f': bool(u.get('f')), 'note': u.get('note') or '',
                       'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
                      for u in members]}
+    g['texts'] = [dict(r, block=u['block'], edit=u['id']) for u in members for r in _text_rows(u)]     # P13: one table
     g['next'] = state.STATES[low + 1] if low + 1 < len(state.STATES) and not no and not nok else None
     g['previous'] = 'Proposal' if no else 'Uploaded' if nok else state.STATES[low - 1] if low > 0 else None
     if g['f']:

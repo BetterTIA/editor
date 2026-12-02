@@ -118,7 +118,8 @@ def get_edit(e, a):
             'url': '%s/?edit=%s' % (e.url, q(a['id']))}
 
 
-KIND_FIELDS = {'network': ('nw',), 'interface': ('section', 'members'), 'new_network': ('after_nw', 'title', 'after')}
+KIND_FIELDS = {'network': ('nw',), 'interface': ('section', 'members'), 'new_network': ('after_nw', 'title', 'after'),
+               'delete_network': ('nw',), 'delete_member': ('names',), 'texts': ('texts',)}
 OPTIONAL = ('after', 'comment', 'language', 'title_after', 'comment_after')
 
 
@@ -139,7 +140,8 @@ def propose_edit(e, a, client=None):
 
 def update_edit(e, a):
     r = e.req('POST', '/api/edits/%s/after' % q(a['id']),
-              {k: a.get(k) for k in ('after', 'note', 'section', 'members', 'title', 'comment', 'title_after', 'comment_after')})
+              {k: a.get(k) for k in ('after', 'note', 'section', 'members', 'title', 'comment', 'title_after', 'comment_after',
+                                     'texts')})
     return {'id': r['edit']['id'], 'state': r['edit']['state'], 'errors': r['errors']}
 
 
@@ -311,15 +313,21 @@ MODEL = {'type': 'object', 'description': 'network model: LAD {elements, rungs} 
                                           'start from get_network, keep the ids of kept elements, new ids for new ones'}
 TS = {'type': 'string', 'description': 'export timestamp YYYYMMDD-HHMMSS (default: the newest export of the block)'}
 HMI_TS = {'type': 'string', 'description': 'HMI export timestamp YYYYMMDD-HHMMSS (default: the newest HMI export)'}
-KIND = {'type': 'string', 'enum': ['network', 'interface', 'new_network'],
+KIND = {'type': 'string', 'enum': list(KIND_FIELDS),
         'description': 'what the edit changes (default network)'}
 TITLE_AFTER = {'type': 'string', 'description': 'network edit: the new network title ("" = keep the current one); name the function, no Deck card numbers'}
 COMMENT_AFTER = {'type': 'string', 'description': 'network edit: the new network comment ("" = keep the current one); describe the function or give warnings, not our solution (that goes to the edit note)'}
 SECTION = {'type': 'string', 'enum': ['Input', 'Output', 'InOut', 'Static', 'Temp', 'Constant'],
            'description': 'interface section the members are added to'}
-MEMBERS = {'type': 'array', 'description': 'interface members to add (adding only; changing or removing is not offered)',
+MEMBERS = {'type': 'array', 'description': 'interface members to add (adding only; removing = kind delete_member, changing is not offered)',
            'items': {'type': 'object', 'required': ['name', 'type'], 'properties': {
                'name': S, 'type': S, 'comment': S, 'initial': {'type': 'string', 'description': 'start value'}}}}
+
+NAMES = {'type': 'array', 'items': S, 'description': 'delete_member: names of interface members of one section to delete; '
+                                                  'refused while a network of the block still uses one'}
+TEXTS = {'type': 'array', 'description': 'texts: title / comment changes of many networks of the block ("" or missing = keep)',
+         'items': {'type': 'object', 'required': ['nw'], 'properties': {'nw': I, 'title_after': TITLE_AFTER,
+                                                                       'comment_after': COMMENT_AFTER}}}
 
 TOOLS = [
     ('list_projects', 'Projects in the editor with their exports, edits by state and the TIA Portal status.',
@@ -339,11 +347,14 @@ TOOLS = [
                      'kind "interface": add members to one section of the block interface (section + members). '
                      'kind "new_network": a new network after NW after_nw (0 = at the start) with a unique title, '
                      'optional comment and language (LAD/FBD, default the block language) and its "after" model. '
+                     'kind "delete_network": delete network nw (the networks after it move up). '
+                     'kind "delete_member": delete interface members (names, one section) no network uses any more. '
+                     'kind "texts": new titles / comments of many networks of the block in one edit (texts). '
                      'Returns the id, LAD/FBD rule errors and warnings (e.g. a #operand missing from the interface). '
                      'A human reviews and approves it in the editor.',
      _schema({'project': S, 'round': {'type': 'string', 'description': 'round / topic the edit belongs to'},
               'block': S, 'kind': KIND, 'nw': I, 'after': MODEL, 'note': S,
-              'section': SECTION, 'members': MEMBERS,
+              'section': SECTION, 'members': MEMBERS, 'names': NAMES, 'texts': TEXTS,
               'after_nw': {'type': 'integer', 'minimum': 0, 'description': 'new_network: the network it follows (0 = at the start)'},
               'title': {'type': 'string', 'description': 'new_network: title (unique in the block)'},
               'comment': {'type': 'string', 'description': 'new_network: network comment'},
@@ -352,8 +363,8 @@ TOOLS = [
               'by': {'type': 'string', 'description': 'author shown in the history (default: the client name)'}},
              ['project', 'round', 'block']), propose_edit),
     ('update_edit', 'Change a Proposal: the "after" model of a network edit, the members/section of an interface edit, '
-                    'and the note. A Disapproved edit goes back to Proposal with the change.',
-     _schema({'id': S, 'after': MODEL, 'note': S, 'section': SECTION, 'members': MEMBERS,
+                    'the texts of a texts edit, and the note. A Disapproved edit goes back to Proposal with the change.',
+     _schema({'id': S, 'after': MODEL, 'note': S, 'section': SECTION, 'members': MEMBERS, 'texts': TEXTS,
               'title': {'type': 'string', 'description': 'new_network: title'},
               'comment': {'type': 'string', 'description': 'new_network: comment'},
               'title_after': TITLE_AFTER, 'comment_after': COMMENT_AFTER}, ['id']), update_edit),

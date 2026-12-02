@@ -207,15 +207,49 @@ in the tree under its block.
 | `interface` | `section: Input\|Output\|InOut\|Static\|Temp\|Constant`, `members: [{name, type, comment?, initial?}]` | `Interface: +4 Static` |
 | `new_network` | `after_nw` (0 = at the start), `title` (unique in the block), `comment?`, `language?` (`LAD`/`FBD`, default the block's), `after` | `NW 3+ (new): <title>` |
 | `hmi_screen` | `screen`, `new?`, `hmi?`, `after?` (screen model) or `preset` + `params?` — see [HMI screens](#hmi-screens-wincc-unified) | `Screen: <name>` (`(new)`) under the HMI |
+| `delete_network` | `nw` (LAD or FBD) | `NW 5: <title> (deleted)` |
+| `delete_member` | `names: ["Aux", …]` (one section) | `Interface: −2 Static` |
+| `texts` | `texts: [{nw, title_after?, comment_after?}]` (many networks of the block) | `Texts of NW 1, 3, 8` |
 
 Stored fields per kind (all edits: `id, project, round, kind, block, block_kind, block_number, f, author, time, state,
 note, history, checks, writes?, group?`):
 - `network`: `nw, title, comment_before, language, before {model, export_ts}, after, title_after?, comment_after?`;
 - `interface`: `nw: null, section, members, before {interface: {Section: [{name, type}]}, export_ts}`;
 - `new_network`: `nw` (= after_nw + 1, the expected number), `after_nw, after_title` (title of the network it follows),
-  `title, comment?, language, after, before {export_ts}` (its "before" is an empty network).
+  `title, comment?, language, after, before {export_ts}` (its "before" is an empty network);
+- `delete_network`: `nw, title, comment_before, language, before {model, export_ts}, gap {prev, next, between}` (the
+  nearest titled networks around it and how many networks lie between them, the deleted one included);
+- `delete_member`: `nw: null, section, members` (as in the export), `before {interface, export_ts}`;
+- `texts`: `nw: null, texts: [{nw, title, comment_before, title_after?, comment_after?}], before {export_ts}`.
 
-**Interface edits** only **add** members (changing or removing a member is not offered — propose that by hand). A
+**Deleting a network** (D26 / P12): the edit page draws the network with every element deleted (red, dashed) and warns
+that the networks after it move up by one (NW 6 → NW 5 …). A title that occurs twice in the block is refused (400): the
+export check finds the network by its title. *Check export*: a titled network is no longer in the export; an untitled
+one — between its titled neighbours there is one network fewer. Written only through SimaticML: the network in TIA must
+still equal the edit's "before" (else refused before any write); deletions go after the other edits of the block,
+the highest number first.
+
+**Deleting interface members** (D26 / P12): refused (400) while the block's code uses `#name` (the networks of the
+export, or an SCL body) — except networks that a pending edit of the same block deletes, or changes into an "after"
+without the member; then propose them in one group. The edit page shows the deleted rows struck through. *Check export*:
+none of the names is in the export interface. Written only through SimaticML, after every other edit of the block
+(UPLOAD_ORDER); the Upload refuses before any write when a network of the edited export still uses a deleted member. Only
+the block itself is checked: an access from another block to the instance DB (`"DB_X".Member`) is not found.
+
+**Network texts** (P13): one edit for the titles / comments of many networks; the edit page and the group page show a
+table *network · title before → after · comment before → after* (a `network` edit with `title_after` / `comment_after`
+is a row too). The new titles must stay unique in the block (400). Written only through SimaticML (every network's
+texts in the same import, each network found by its title); *Check export*: every network has its new title / comment.
+`GET /api/edits/<id>` → `texts_table`, `GET /api/groups/<id>` → `texts: [{edit, block, nw, title, title_after?, …}]`.
+
+**Shapes the Upload does not write** (D28): a network edit whose logic changes and whose "after" holds a `PID_…`
+technology instruction, or a math box (ADD, SUB, MUL, DIV, MOD, NEG, ABS, INC, DEC, CALCULATE, EXPT, SQR, SQRT) on a
+parallel branch that closes into another rung: the proposal is kept (TIA steps by hand, the M1 workflow), but `GET
+/api/edits/<id>` warns and gives `upload_note`, and the Upload (single and group) refuses before any write (409, NOTHING
+WAS WRITTEN). **A deleted parallel branch** (D21): the edit page warns "Parallel branch deleted: …" with its elements,
+since the drawing shows them as deleted elements in series.
+
+**Interface edits** only **add** members (removing: kind `delete_member`; changing a member is not offered — propose that by hand). A
 name that is already in the block interface (any section, case-insensitive) is refused (400). The edit page shows the
 section before (the export) and after (added rows green), the other sections as counts. *Check export*: each member is
 in its section of the export with the same type (order does not matter; another section or another type = mismatch).
@@ -920,7 +954,7 @@ error of the editor = `isError: true` with its message):
 | `get_network` | `project`, `block`, `nw`, `export_ts?` | `/api/network` without the SVG geometry: `elements`, `rungs`/`wires` (LAD) or `signals` (FBD), `title`, `comment`, `language`, `f`, `as_lad?` |
 | `list_edits` | `project?`, `state?` | edit summaries `{id, project, round, block, nw, title, language, f, state, author, time, note, last_check}` |
 | `get_edit` | `id` | `edit` (before/after, checks, writes, history), `diff`, `errors`, `warnings`, `next`/`previous`, `checked_allowed`, `tia`, `procedure` (markdown), `url` |
-| `propose_edit` | `project`, `round`, `block`, `kind?` + per kind: `nw`, `after?`, `title_after?`, `comment_after?` (network) · `section`, `members` (interface) · `after_nw`, `title`, `after`, `comment?`, `language?` (new_network); `note?`, `by?` | new edit in state **Proposal** (`POST /api/edits`, author = `by` or the client name) → `{id, state, errors, warnings, url}`; `errors` = the LAD/FBD rules of `/api/layout`, `warnings` include the #operand warning |
+| `propose_edit` | `project`, `round`, `block`, `kind?` + per kind: `nw`, `after?`, `title_after?`, `comment_after?` (network) · `section`, `members` (interface) · `after_nw`, `title`, `after`, `comment?`, `language?` (new_network) · `nw` (delete_network) · `names` (delete_member) · `texts` (texts); `note?`, `by?` | new edit in state **Proposal** (`POST /api/edits`, author = `by` or the client name) → `{id, state, errors, warnings, url}`; `errors` = the LAD/FBD rules of `/api/layout`, `warnings` include the #operand warning |
 | `update_edit` | `id`, `after?`, `note?`, `section?`, `members?`, `title?`, `comment?`, `title_after?`, `comment_after?` | changes a Proposal (a Disapproved edit goes back to Proposal) → `{id, state, errors}` |
 | `delete_edit` | `id`, `force?` | `DELETE /api/edits/<id>` (`force: true` = `?force=1`, also an edit written to TIA; only on a person's explicit instruction) |
 | `cleanup_edits` | `project?`, `states?`, `group?`, `card?`, `older_than_days?`, `all?`, `dry_run?` (default true), `force?` | `POST /api/cleanup` |

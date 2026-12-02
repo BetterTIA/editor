@@ -51,6 +51,12 @@ def where(u):
         return 'Screen: %s%s' % (u.get('screen'), ' (new)' if u.get('new') else '')
     if u.get('kind') == 'new_network':
         return 'NW %s+ (new): %s' % (u.get('after_nw'), u.get('title') or '(no title)')
+    if u.get('kind') == 'delete_network':
+        return 'NW %s: %s (deleted)' % (u['nw'], u.get('title') or '(no title)')
+    if u.get('kind') == 'delete_member':
+        return 'Interface: −%d %s' % (len(u.get('members') or []), u.get('section'))
+    if u.get('kind') == 'texts':
+        return 'Texts of NW %s' % ', '.join(str(r['nw']) for r in u.get('texts') or [])
     return 'NW %s: %s%s' % (u['nw'], u.get('title') or '(no title)', ' → %s' % u['title_after'] if u.get('title_after') else '')
 
 
@@ -299,6 +305,22 @@ def procedure(u):
     elif u.get('kind') == 'interface':
         inner = steps_interface(u)
         steps = ['Open the block %s (the interface is the upper part of the program editor).' % _c(block_name(u))]
+    elif u.get('kind') == 'delete_network':
+        steps = ['Open the block %s and select network **NW %s: %s**.' % (_c(block_name(u)), u['nw'], u.get('title') or '')]
+        inner = ['Delete the network: right-click its title line → **Delete** (`Del`) %s; the networks after it move up by one.' % N]
+    elif u.get('kind') == 'delete_member':
+        sec = SECTION_TEXT.get(u.get('section'), u.get('section'))
+        steps = ['Open the block %s (the interface is the upper part of the program editor).' % _c(block_name(u))]
+        inner = ['Open the block interface → section **%s** → delete %s (right-click the row → **Delete**).' % (sec, member_text(m))
+                 for m in u.get('members') or []]
+    elif u.get('kind') == 'texts':
+        steps = ['Open the block %s.' % _c(block_name(u))]
+        inner = []
+        for r in u.get('texts') or []:
+            if r.get('title_after'):
+                inner.append('NW %s: rename the network title to **%s** (click the title line of the network and type).' % (r['nw'], r['title_after']))
+            if r.get('comment_after'):
+                inner.append('NW %s: change the network comment to “%s” (the comment line below the title).' % (r['nw'], r['comment_after']))
     elif u.get('kind') == 'new_network':
         empty = {'language': 'FBD', 'elements': []} if fbd.is_fbd(u['after']) else {'elements': [], 'rungs': []}
         if u['after_nw']:

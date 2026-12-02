@@ -6,6 +6,13 @@
 - New state **Tested NOK** beside Tested (P9): from Uploaded with what did not work (required), time and the version of
   the Uploaded like Tested; `tested_nok` in the edit, MCP `set_state` / `get_edit` / `list_edits`; the Tested retention
   keeps it; UI button "Tested NOK…" on an Uploaded edit or group.
+- New edit kinds `delete_network` and `delete_member` (D26 / P12): "before → nothing" with the later networks moving up;
+  a member still used in the block's networks is refused unless a pending edit removes that use; written through
+  SimaticML only (pre-checked before the first write), checked as absent in a fresh export. API, MCP `propose_edit`, UI.
+- New edit kind `texts` (P13): titles / comments of many networks of a block in one edit; a table "network · title
+  before → after · comment before → after" on the edit and the group page; written in one SimaticML import, all checked.
+- D28: a network edit with a `PID_…` instruction or a math box on a closing parallel branch is warned at the proposal and
+  refused by the Upload before any write. D21: a deleted parallel branch is named in a warning on the edit page.
 
 ### Export check and the SimaticML generator (round 16)
 - The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does

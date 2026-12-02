@@ -247,6 +247,39 @@ class TestEditBlock(unittest.TestCase):
         self.assertRaises(simaticml.XmlError, simaticml.edit_block, t, [STATION_EDITS[2]], find)
         self.assertIsNone(simaticml.f_block(read('tia', 'Station', 'FB_Station.xml')))
 
+    def test_delete_network_member_and_texts(self):
+        """D26 / P12 / P13: a network deleted, interface members deleted (also a section left empty), the texts of many
+        networks; a deleted member the networks still use, or a network changed since the proposal, is refused."""
+        t = read('tia', 'Station', 'FB_Station.xml')
+        del_nw = {'id': 'U5', 'kind': 'delete_network', 'nw': 2, 'title': 'Run lamp', 'before': RUN_LAMP}
+        del_run = {'id': 'U6', 'kind': 'delete_member', 'section': 'Static', 'members': [{'name': 'Run', 'type': 'Bool'}]}
+        del_lamp = {'id': 'U7', 'kind': 'delete_member', 'section': 'Output', 'members': [{'name': 'Lamp', 'type': 'Bool'}]}
+        new, notes = simaticml.edit_block(t, [del_run, del_lamp, del_nw], find)
+        self.assertEqual([n['title'] for n in simaticml.networks(new)], ['Sequence'])
+        self.assertEqual(notes, ['U6: 1 member(s) deleted from Static', 'U7: 1 member(s) deleted from Output',
+                                 'U5: NW 2 "Run lamp" deleted'])
+        self.assertNotIn('<Member Name="Run"', new)
+        self.assertIn('<Section Name="Output" />', new)
+        self.assertIn('<Member Name="Seq" Datatype="&quot;FB_Sequence&quot;">', new)       # the nested multi-instance stays
+        with self.assertRaises(simaticml.XmlError) as e:                          # NW 2 still uses #Run
+            simaticml.edit_block(t, [del_run], find)
+        self.assertIn('#Run (NW 2, U6)', str(e.exception))
+        with self.assertRaises(simaticml.XmlError) as e:                          # the GRAPH multi-instance call uses #Seq
+            simaticml.edit_block(t, [dict(del_run, members=[{'name': 'Seq', 'type': '"FB_Sequence"'}])], find)
+        self.assertIn('#Seq (NW 1', str(e.exception))
+        self.assertNotIn('Member Name="Seq"', simaticml.remove_members(t, 'Static', ['Seq']))
+        with self.assertRaises(simaticml.XmlError):                               # the network changed since the proposal
+            simaticml.edit_block(t, [dict(del_nw, before=RUN_LAMP_AFTER)], find)
+        texts = {'id': 'U8', 'kind': 'texts', 'texts': [
+            {'nw': 1, 'title': 'Sequence', 'title_after': 'Main sequence', 'comment_before': ''},
+            {'nw': 2, 'title': 'Run lamp', 'comment_before': '', 'comment_after': 'on while running'}]}
+        new, notes = simaticml.edit_block(t, [texts], find)
+        nets = simaticml.networks(new)
+        self.assertEqual([(n['title'], n['comment']) for n in nets], [('Main sequence', ''), ('Run lamp', 'on while running')])
+        self.assertEqual([n['flgnet'] for n in nets], [n['flgnet'] for n in simaticml.networks(t)])
+        with self.assertRaises(simaticml.XmlError):                               # NW 2 is not "Other" any more
+            simaticml.edit_block(t, [dict(texts, texts=[dict(texts['texts'][1], title='Other')])], find)
+
     def test_block_without_networks_and_empty_network(self):
         t = read('tia', 'Station', 'OB_Cyclic.xml')
         a, b = t.index('      <SW.Blocks.CompileUnit'), t.rindex('</SW.Blocks.CompileUnit>') + len('</SW.Blocks.CompileUnit>\r\n')

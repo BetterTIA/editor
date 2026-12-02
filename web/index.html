@@ -233,6 +233,11 @@ svg .frame-error { fill: color-mix(in srgb, var(--warning) 10%, transparent); st
 .iface th { text-align: left; color: var(--muted); font: 600 11px "Segoe UI", system-ui, sans-serif; padding: 2px 6px; border-bottom: 1px solid var(--edge); }
 .iface td { padding: 2px 6px; border-bottom: 1px dashed var(--edge); overflow-wrap: anywhere; }
 .iface tr.added td { color: var(--added); font-weight: 700; background: color-mix(in srgb, var(--added) 8%, transparent); }
+.iface tr.removed td { color: var(--deleted); text-decoration: line-through; background: color-mix(in srgb, var(--deleted) 8%, transparent); }
+table.ttab { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.ttab th { text-align: left; color: var(--muted); font-weight: 600; padding: 2px 6px; border-bottom: 1px solid var(--edge); }
+table.ttab td { padding: 2px 6px; border-bottom: 1px dashed var(--edge); overflow-wrap: anywhere; vertical-align: top; }
+table.ttab .old { color: var(--deleted); text-decoration: line-through; } table.ttab .new { color: var(--added); }
 .iface .other { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
 .texts > div { padding: 2px 0; } .texts .old { color: var(--deleted); text-decoration: line-through; } .texts .new { color: var(--added); }
 .texts .hint { display: inline-block; min-width: 70px; }
@@ -690,12 +695,15 @@ function editTitleHtml(u) {
 // what an edit changes: "NW 2: title", "Interface: +4 Static", "NW 3+ (new): title"
 function editWhere(u) {
   if (u.kind === 'interface') return `Interface: +${(u.members || []).length} ${u.section}`;
+  if (u.kind === 'delete_member') return `Interface: −${(u.members || []).length} ${u.section}`;
+  if (u.kind === 'delete_network') return `NW ${u.nw}: ${u.title || ''} (deleted)`;
+  if (u.kind === 'texts') return `Texts of NW ${(u.texts || []).map(r => r.nw).join(', ')}`;
   if (u.kind === 'new_network') return `NW ${u.after_nw}+ (new): ${u.title || ''}`;
   if (u.kind === 'hmi_screen') return `Screen: ${u.screen}${u.new ? ' (new)' : ''}`;
   return `NW ${u.nw}: ${u.title || ''}${u.title_after ? ' → ' + u.title_after : ''}`;
 }
-const treeKey = u => ['interface', 'new_network', 'hmi_screen'].includes(u.kind) ? u.kind + ':' + u.id : 'nw:' + u.nw;
-const treeOrder = u => u.kind === 'interface' || u.kind === 'hmi_screen' ? -1 : u.kind === 'new_network' ? u.after_nw + 0.5 : u.nw;
+const treeKey = u => ['interface', 'new_network', 'hmi_screen', 'delete_member', 'texts'].includes(u.kind) ? u.kind + ':' + u.id : 'nw:' + u.nw;
+const treeOrder = u => ['interface', 'hmi_screen', 'delete_member', 'texts'].includes(u.kind) ? -1 : u.kind === 'new_network' ? u.after_nw + 0.5 : u.nw;
 let lastState = {projects: []};
 document.addEventListener('input', e => {             // card filter of the edit tree: hides groups of other cards
   if (e.target.id !== 'card-filter') return;
@@ -815,7 +823,7 @@ async function showEdit(uid, error) {
         (u.kind !== 'hmi_screen' ? `<button id="upload-nc" class="tia" ${canTia && !d.upload_note ? '' : 'disabled'} title="for blocks CompileBlock cannot compile after a re-import: import through SimaticML without any compile → Signed &quot;waiting for Rebuild all&quot;; then Rebuild all in TIA">Upload without compile</button>` : '') +
         (d.upload_note ? `<span class="fblock">⚠ ${esc(d.upload_note)}</span>` : d.upload_via ? `<span class="hint">via ${esc(d.upload_via)}</span>` : '')) : '') +
     (u.state === 'Signed' ? `<button id="check" class="tia check" ${canTia ? '' : 'disabled'} title="${canTia ? 'TIAC_Reader exports it and compares it with the proposal; on a match → Checked' : 'fill in the TIA settings for the project first'}">Check in TIA</button>` : '') +
-    (u.state === 'Proposal' ? (u.kind === 'interface' ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
+    (u.state === 'Proposal' ? (['interface', 'delete_network', 'delete_member', 'texts'].includes(u.kind) ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
     `<button id="del-edit" class="danger" title="removes the edit from the editor${u.group ? ' (it leaves its group)' : ''}; TIA is not touched">Delete edit${DELETABLE.includes(u.state) ? '' : ' (written to TIA)'}</button>` +
     `<span class="progress" id="progress"></span>` +
     `</div>` + disapproveHtml(u.state, u.disapproved) + testedNokHtml(u.state, u.tested_nok) +
@@ -826,12 +834,12 @@ async function showEdit(uid, error) {
     (d.errors.some(c => c.unverified) ? `<div class="hint">${d.errors.filter(c => c.unverified).map(c => esc(c.error)).join('<br>')}</div>` : '') +
     (error ? `<div class="warning"><b>⚠ ${esc(error)}</b></div>` : '') +
     d.warnings.map(v => `<div class="warning">⚠ ${esc(v)}</div>`).join('') +
-    (d.texts ? `<details class="panel" open><summary>Network text <span class="sum">title / comment, set after the import</span></summary><div class="body texts">` +
-      Object.entries(d.texts).map(([k, [a, b]]) => `<div><span class="hint">${k === 'title_after' ? 'Title' : 'Comment'}</span> ` +
-        `<span class="old">${esc(a || '(none)')}</span> → <b class="new">${esc(b)}</b></div>`).join('') + `</div></details>` : '') +
+    (d.texts_table ? `<details class="panel" open><summary>Network texts <span class="sum">${d.texts_table.length} network(s): title / comment before → after</span></summary>` +
+      `<div class="body">${textsTable(d.texts_table)}</div></details>` : '') +
     (d.screen_diff ? hmiDiffHtml(u, d) : d.interface ? `<details class="panel" open><summary>Interface <span class="sum">section ${esc(d.interface.section)}: before / after</span>` +
-      `<span class="legend"><span class="p">added</span></span></summary><div class="body">${interfaceHtml(d.interface)}</div></details>`
-    : `<details class="panel" open><summary>Model <span class="sum">${u.kind === 'new_network' ? `new ${esc(u.language || '')} network after NW ${u.after_nw}` : '"after" against the export'}</span>` +
+      `<span class="legend">${u.kind === 'delete_member' ? '<span class="s">deleted</span>' : '<span class="p">added</span>'}</span></summary><div class="body">${interfaceHtml(d.interface)}</div></details>`
+    : u.kind === 'texts' ? ''
+    : `<details class="panel" open><summary>Model <span class="sum">${u.kind === 'new_network' ? `new ${esc(u.language || '')} network after NW ${u.after_nw}` : u.kind === 'delete_network' ? `NW ${u.nw} before → nothing (deleted)` : '"after" against the export'}</span>` +
     `<span class="legend"><span class="p">added</span><span class="z">changed</span><span class="s">deleted</span></span></summary><div class="body canvas-body" id="model"></div></details>`) +
     `<details class="panel checks" open><summary>Export checks <span class="sum">${checks.length ? `${checks.length} · latest ${last.match ? 'match' : 'mismatch'}` : 'none yet'}</span></summary><div class="body">` +
     (checks.length ? checks.map(k =>
@@ -1026,6 +1034,8 @@ async function showGroup(gid, message) {
       `<b>${esc(m.where)}</b>${m.f ? '<span class="fblock">F</span>' : ''}<span class="hint">${esc(m.note)}</span>` +
       (m.state === 'Approved' ? `<button class="small" data-signed="${esc(m.id)}" title="the member was written another way (by hand, XML import…) → Signed; then Check it">Written by hand → Signed</button>` : '') +
       `</div>`).join('') + `</div></details>` +
+    (g.texts && g.texts.length ? `<details class="panel" open><summary>Network texts <span class="sum">${g.texts.length} network(s) in the group: title / comment before → after</span></summary>` +
+      `<div class="body">${textsTable(g.texts, true)}</div></details>` : '') +
     `<details class="panel" id="procedure-panel" open hidden><summary>TIA steps <span class="sum">all members, in order</span>` +
     `<span class="end"><button id="procedure-copy" class="small" title="copies the markdown">Copy</button></span></summary><div class="body checks procedure" id="procedure"></div></details>`;
   for (const b of document.querySelectorAll('button[data-gstate]')) b.onclick = async () => {
@@ -1067,9 +1077,16 @@ async function showGroup(gid, message) {
 }
 
 // E2: interface edit — the edited section before / after, the other sections as counts
+// P13: network · title before → after · comment before → after (block / edit columns in the group view)
+function textsTable(rows, group) {
+  const cell = (a, b, changed) => changed ? `<span class="old">${esc(a || '(none)')}</span> → <b class="new">${esc(b)}</b>` : esc(a || '');
+  return `<table class="ttab"><tr>${group ? '<th>Edit</th><th>Block</th>' : ''}<th>NW</th><th>Title before → after</th><th>Comment before → after</th></tr>` +
+    rows.map(r => `<tr>${group ? `<td><a href="?edit=${enc(r.edit)}">${esc(r.edit)}</a></td><td>${esc(r.block)}</td>` : ''}<td>${r.nw}</td>` +
+      `<td>${cell(r.title, r.title_after, 'title_after' in r)}</td><td>${cell(r.comment_before, r.comment_after, 'comment_after' in r)}</td></tr>`).join('') + `</table>`;
+}
 function interfaceHtml(x) {
   const table = rows => `<table><tr><th>Name</th><th>Data type</th><th>Start value</th><th>Comment</th></tr>` +
-    (rows.length ? rows.map(m => `<tr class="${m.added ? 'added' : ''}"><td>${m.added ? '+ ' : ''}${esc(m.name)}</td><td>${esc(m.type)}</td>` +
+    (rows.length ? rows.map(m => `<tr class="${m.added ? 'added' : m.removed ? 'removed' : ''}"><td>${m.added ? '+ ' : m.removed ? '− ' : ''}${esc(m.name)}</td><td>${esc(m.type)}</td>` +
       `<td>${esc(m.initial || '')}</td><td>${esc(m.comment || '')}</td></tr>`).join('') : '<tr><td colspan="4">(empty)</td></tr>') + `</table>`;
   const other = Object.entries(x.before).filter(([k]) => k !== x.section).map(([k, v]) => `${k} ${v.length}`);
   return `<div class="iface"><div><h3>Before (export)</h3>${table(x.before[x.section] || [])}</div>` +
