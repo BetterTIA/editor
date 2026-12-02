@@ -189,6 +189,11 @@ class TestAdopt(Base):
         self.assertEqual(self.edit(a['id'])['edit']['state'], 'Proposal')     # a check never approves
         self.assertEqual(self.state(a['id'], 'Approved')[0], 200)
         self.assertTrue(self.edit(a['id'])['adopt_check'])
+        s, r = self.state(a['id'], 'Signed', reason='seen in TIA')       # §2: Signed only by the check, never set by hand
+        self.assertEqual(s, 409, r)
+        self.assertIn('only by the check', r['error'])
+        e = mcp_server.Editor(self.url)
+        self.assertTrue(mcp_server.call_tool(e, 'set_state', {'id': a['id'], 'state': 'Signed', 'reason': 'x'}).get('isError'))
         s, r = self.req('POST', '/api/edits/%s/upload' % a['id'], {})
         self.assertEqual(s, 409, r)
         self.assertIn('NOTHING WAS WRITTEN', r['error'])
@@ -305,6 +310,29 @@ class TestDeleteChecks(Base):
         self.assertIn('a deleted Input parameter changes every call', refused[0])
         refused, _ = server._outside_uses(mcp, 30, self.root, self.data, PROJECT, TIA, [dict(u, block_kind='FC')])
         self.assertIn('is an FC', refused[0])
+
+    def test_unknown_shapes_count_as_use(self):
+        """Fail-safe: an unknown reference type, a user without locations, an array element are uses; an answer without
+        calledVia, a block of unknown kind, a multi-instance array or an unreadable catalog refuse."""
+        users = lambda us: server._member_users({'elements': [{'name': 'DB_B."DB_B".Speed[2]', 'usedBy': us}]}, ['Speed'], 'FB_C')
+        self.assertEqual(len(users([{'name': 'OB_Main', 'locations': [{'referenceType': 'Other', 'access': 'Read'}]}])), 1)
+        self.assertEqual(len(users([{'name': 'HMI_Tag_1', 'locations': []}])), 1)
+        self.assertEqual(users([{'name': 'UDT_X', 'locations': [{'referenceType': 'InstanceType', 'access': 'Multiinstance'}]},
+                                {'name': 'Conn', 'locations': [{'referenceType': 'Uses', 'access': 'Undefined'}]},
+                                {'name': 'FB_C', 'locations': [{'referenceType': 'UsedBy', 'access': 'Read'}]}]), [])
+        u = {'id': 'U9', 'kind': 'delete_member', 'block': 'FB_Conveyor', 'block_kind': 'FB', 'section': 'Static',
+             'members': [{'name': 'Speed'}]}
+        mcp = self.srv.RequestHandlerClass.mcp
+        run = lambda x: server._outside_uses(mcp, 30, self.root, self.data, PROJECT, TIA, [x])[0]
+        self.xref({'FB_Conveyor': {'objectPath': 'FB_Conveyor', 'elements': []}})          # no calledVia
+        self.assertIn('no readable calledVia', run(u)[0])
+        self.assertIn('is an ?', run(dict(u, block_kind=None))[0])
+        from unittest import mock
+        blocks = [{'name': 'FB_Line', 'interface': {'static': [{'name': 'Belts', 'type': 'Array[0..1] of "FB_Conveyor'}]}}]
+        with mock.patch.object(server.catalog, 'catalog', return_value={'blocks': blocks}):
+            self.assertIn('multi-instance in FB_Line', run(u)[0])
+        with mock.patch.object(server.catalog, 'catalog', side_effect=OSError('no export')):
+            self.assertIn('no export', run(u)[0])
 
     def test_only_network_refused(self):
         s, r = self.req('POST', '/api/edits', {'project': PROJECT, 'round': 'K18', 'kind': 'delete_network',

@@ -10,10 +10,13 @@
 - P8 b **Adopt from TIA**: a written network edit whose network in a fresh export differs from its "after" gets *Adopt
   from TIA* (`POST /api/edits/<id>/adopt`, MCP `propose_adopt`): a new linked Proposal, before = its "after", after =
   TIA. Approved unchanged, nothing is written — a check on an export taken after the approval moves it Approved → Signed
-  ("already in TIA (adopted)") → Checked; changed, it is uploaded as usual over the adopted TIA network.
+  ("already in TIA (adopted)") → Checked; changed, it is uploaded as usual over the adopted TIA network. Its Signed is
+  never set through the state API / MCP `set_state` (409).
 - Answer 7: the Upload of a `delete_member` reads the Reader's cross-references (instance DBs, callers, HMI) first and
   refuses before any write while anything outside the block uses a deleted member, a deleted parameter of a called FB,
-  a multi-instance FB or an FC; a missing / failing / incomplete Reader refuses too.
+  a multi-instance FB or an FC; a missing / failing / incomplete Reader refuses too. Fail-safe parsing: only the known
+  non-uses are skipped (declaration, instance entry, `Uses` / `InstanceType`); an unknown reference type, a user without
+  locations, an answer without `calledVia`, a block of unknown kind, an array of the FB or an unreadable catalog refuse.
 - Answer 8: deleting the only network of a block is refused at the proposal and in the Upload pre-check.
 - Answer 1 (A): a compile that covered the safety program (Writer W9 `failsafe`, or an error text starting
   "F-PROGRAM …") is put at the top of the Upload message, into the write record and the history, red in the UI;

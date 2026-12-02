@@ -922,6 +922,7 @@ def api_edit_state(data, uid, body):
         raise state.StateError('the body must be a JSON object', 400)
     with state.LOCK:
         project, s, u = state.find(data, uid)
+        _adopt_signed_by_check(u, body.get('state'))
         state.change_state(u, body.get('state'), body.get('by'), body.get('reason'),
                            state.version_for(s, body.get('state'), body.get('version')))
         _keep_version(s, [u])
@@ -3456,6 +3457,7 @@ def api_group_state(data, gid, body):
             if u['state'] == target:
                 continue
             try:
+                _adopt_signed_by_check(u, target)
                 state.change_state(json.loads(json.dumps(u)), target, body.get('by'), body.get('reason'), version)  # a trial
             except state.StateError as e:
                 why.append('%s: %s' % (u['id'], e))
@@ -3623,14 +3625,16 @@ def _xref(k, steps, obj, tia, ppath):
 
 def _member_users(x, names, block):
     """Uses of the members `names` (or of anything nested in them) in an instance DB's cross-references, outside the FB
-    block itself -> ['DB.member: user (type) @ location']. Declarations and the DB-level instance entries are no use."""
+    block itself -> ['DB.member: user (type) @ location']. Only the known non-uses are skipped (a declaration, the DB-level
+    instance entry, what the member itself uses or is typed by); an unknown reference type or a user without locations
+    counts as a use (fail-safe)."""
     want, res = {n.lower() for n in names}, []
     for el in x['elements']:
-        segs = [s.strip('"').lower() for s in (el.get('name') or '').split('.')]
+        segs = [s.strip('"').split('[')[0].lower() for s in (el.get('name') or '').split('.')]
         if not want & set(segs[1:]):
             continue
         for us in el.get('usedBy') or []:
-            locs = [l for l in us.get('locations') or [] if l.get('referenceType') == 'UsedBy'
+            locs = [l for l in us.get('locations') or [{}] if l.get('referenceType') not in ('Uses', 'InstanceType')
                     and l.get('access') not in ('Declaration', 'InstanceDB')]
             if locs and us.get('name') != block:
                 res.append('%s: %s (%s) @ %s' % (el['name'], us.get('name'), us.get('typeName') or '?',
@@ -3639,13 +3643,11 @@ def _member_users(x, names, block):
 
 
 def _multi_instances(root, project, fb):
-    """Blocks of the newest export that declare FB fb as a multi-instance (the Reader's cross-references miss them)."""
-    try:
-        blocks = catalog.catalog(root, project)['blocks']
-    except (KeyError, OSError, ValueError):
-        return []
-    return sorted(b['name'] for b in blocks for m in (b.get('interface') or {}).get('static', [])
-                  if str(m.get('type') or '').strip().strip('"') == fb)
+    """Blocks of the newest export that declare FB fb as a multi-instance, an array of them or a parameter instance (the
+    Reader's cross-references miss them); an unreadable catalog raises (the deletion is refused)."""
+    blocks = catalog.catalog(root, project)['blocks']
+    return sorted({b['name'] for b in blocks for v in (b.get('interface') or {}).values() for m in v
+                   if re.split(r'\s+of\s+', str(m.get('type') or ''), flags=re.I)[-1].strip().strip('"') == fb})
 
 
 def _outside_uses(mcp, timeout, root, data, project, tia, members):
@@ -3664,10 +3666,11 @@ def _outside_uses(mcp, timeout, root, data, project, tia, members):
         with _client(mcp, 'reader', timeout) as k:
             for u in dels:
                 names = [m['name'] for m in u['members']]
-                if (u.get('block_kind') or '').upper() == 'FC':
-                    refused.append('%s: %s is an FC — the Reader lists no callers of an FC, so deleting its %s member(s) %s '
+                bk = (u.get('block_kind') or '?').upper()
+                if bk != 'FB':                        # FC: no callers in the Reader; unknown kind: not checkable either
+                    refused.append('%s: %s is an %s — the Reader lists no callers of an %s, so deleting its %s member(s) %s '
                                    'cannot be checked; delete them by hand in TIA and update the calls' % (
-                                       u['id'], u['block'], u['section'], ', '.join(names)))
+                                       u['id'], u['block'], bk, bk, u['section'], ', '.join(names)))
                     continue
                 multi = _multi_instances(root, project, u['block'])
                 if multi:
@@ -3676,7 +3679,11 @@ def _outside_uses(mcp, timeout, root, data, project, tia, members):
                     continue
                 fb, found = _xref(k, steps, u['block'], tia, ppath), []
                 idbs = []
-                for c in fb.get('calledVia') or []:
+                if not isinstance(fb.get('calledVia'), list) or not all(
+                        isinstance(c, dict) and c.get('instanceDb') for c in fb['calledVia']):
+                    raise ValueError('%s: the answer has no readable calledVia (the users of its instance DBs) — the Reader '
+                                     'did not take it for an FB, or it is too old' % u['block'])
+                for c in fb['calledVia']:
                     users = [str(x) for x in c.get('usedBy') or []]
                     if any(x.startswith('error:') for x in users):
                         raise ValueError('the users of the instance DB %s are unreadable (%s)' % (c.get('instanceDb'), users))
@@ -3867,6 +3874,14 @@ def _adopt_fresh(u, ts):
     """An unchanged adopt edit's matching check moves it Approved → Signed only with an export taken after the approval."""
     approved = next((h['time'] for h in reversed(u.get('history') or []) if h['state'] == 'Approved'), None)
     return bool(_adopted_unchanged(u) and approved and TS.match(str(ts or '')) and _ts_time(ts) > approved)
+
+
+def _adopt_signed_by_check(u, target):
+    """PLCRuleSet §2: nothing is written for an adopt edit unchanged, so its Signed is only the export check's (evidence: a
+    fresh export after the approval, reason in the history) — never a state set through the API / MCP set_state."""
+    if target == 'Signed' and u['state'] != 'Signed' and _adopted_unchanged(u):
+        raise state.StateError('%s is %s — Signed only by the check of a fresh export taken after the approval (Check in '
+                               'TIA / run_check), not set by hand' % (u['id'], ADOPT_NOTE.split(' — ')[0]))
 
 
 def _as_written(u):
