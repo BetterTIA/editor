@@ -30,6 +30,7 @@ import s7dcl
 import s7dcl_write
 import simaticml
 import state
+import tags
 
 TS = re.compile(r'^\d{8}-\d{6}$')
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web')
@@ -653,7 +654,7 @@ def api_edit_create(root, data, body):
     state._file(data, project)                      # checks --data and the project name
     u = {'interface': _new_interface, 'network': _new_change, 'new_network': _new_net, 'hmi_screen': _new_hmi,
          'delete_network': _new_delete_network, 'texts': _new_texts,
-         'delete_member': lambda *a: _new_delete_member(*a, data=data)}[kind](root, project, block, body)
+         'delete_member': lambda *a: _new_delete_member(*a, data=data), 'tags': tags.new_edit}[kind](root, project, block, body)
     b = u.pop('_block', None) or _load(root, project, u['block'])[1]
     f = bool(u.pop('f_net', None) or b['attributes'].get('S7_Safety') == 'TRUE' or body.get('f'))
     when, by = state.now(), str(body.get('by') or 'editor')[:80]
@@ -914,6 +915,154 @@ def _check_hmi(root, data, uid, u, body):
     return {'match': match, 'export_ts': t, 'nw_export': None, 'note': note, 'diffs': diffs, 'edit': u}
 
 
+# ---------- P14: tags edits (one PLC / HMI tag table) ----------
+
+def _upload_tags(root, data, uid, u, mcp, timeout, portal):
+    """Approved tags edit -> TIAC_Writer: GetPortals, Connect, the pre-checks (only reads and dry runs), then the writes of
+    tags.writes -> Signed (by TIAC_Writer). Any pre-check that fails or cannot read its answer refuses the Upload before
+    the first write (tags.Refused / a failed step: NOTHING WAS WRITTEN). A PLC rename re-reads afterwards the HMI tags
+    bound to the tag and warns when they still name the old one. Like the HMI Upload, no SaveProject."""
+    s = state.load(data, u['project'])
+    try:
+        plc_sp = _tia(s, u['project'], data)['softwarePath']
+    except state.StateError:
+        if u['side'] == 'plc':
+            raise
+        plc_sp = None                                 # an HMI tag that points at the PLC: its safety is then unknown
+    sp = plc_sp if u['side'] == 'plc' else u['device']
+    calls = tags.writes(u, sp)
+    if not TIA_LOCK.acquire(blocking=False):
+        raise state.StateError('another Upload / Check is running — wait until it ends')
+    try:
+        _upload_guard(state.load(data, u['project']))
+    except Exception:
+        TIA_LOCK.release()
+        raise
+    steps, done, notes = [], [], []
+    try:
+        try:
+            with _client(mcp, 'writer', timeout) as k:
+                call = lambda label, nm, arg: _step(steps, label, lambda: k.call(nm, arg))
+                _connect(k, steps, portal)
+                bad, bound = _tags_prechecks(root, u, call, sp, plc_sp)
+                if bad:
+                    steps.append({'step': 'pre-checks before any write', 'ok': False, 'message': '; '.join(bad)[:4000]})
+                    raise tags.Refused('; '.join(bad))
+                for nm, arg in calls:
+                    def write():
+                        r = k.call(nm, arg)
+                        done.append(nm)               # the call went through: a batch with failed items wrote the others
+                        return tags.written(nm, r)
+                    _step(steps, '%s %s' % (nm, arg.get('tagPath') or arg.get('renames') or arg.get('names')), write)
+                notes = _tags_bound_after(u, call, bound)
+            ok, message = True, ('%d Writer call(s) written to the %s tag table %s/%s — compile and save the project in TIA (the '
+                                 'Writer does not call SaveProject)%s' % (len(calls), u['side'].upper(), u['device'], u['table'],
+                                                                          ''.join(' · ' + x for x in notes)))
+        except Exception as e:                        # whatever stops it must be recorded
+            failed = steps and not steps[-1]['ok'] and steps[-1]['step'] not in ('GetPortals', 'Connect')
+            ok, message = False, ('Upload stopped at %s: %s' % (steps[-1]['step'], _reason(e)) if failed else
+                                  CONNECTION_ERROR + str(e) if isinstance(e, mcp_client.MCPError) else 'Upload stopped: %s' % e)
+            message = ('WRITTEN PARTIALLY: %d of %d Writer call(s) were written (%s) — the tag table is half changed in TIA '
+                       '(not saved): close TIA without saving or finish it by hand. ' % (len(done), len(calls), ', '.join(done))
+                       if done else 'NOTHING WAS WRITTEN. ') + message
+        write = {'time': state.now(), 'tool': 'TIAC_Writer', 'steps': steps, 'ok': ok, 'message': message}
+        u = _write(data, uid, write, 'Signed' if ok else None, 'TIAC_Writer')
+    finally:
+        TIA_LOCK.release()
+    return {'ok': ok, 'message': write['message'], 'write': write, 'edit': u}
+
+
+def _tags_prechecks(root, u, call, sp, plc_sp):
+    """-> (problems, {renamed PLC tag: [HMI tags bound to it now]}). Only reads and dry runs; a call that fails raises (the
+    Upload stops before any write: what cannot be read is refused)."""
+    rows, bad, bound = u['tags'], [], {}
+    if u['side'] == 'hmi':
+        bad += tags.check_hmi_before(u, tags.items(call('GetHmiTags %s (before)' % sp, 'GetHmiTags', {'softwarePath': sp})))
+        bad += _hmi_tags_safety(root, u, call, plc_sp)
+        dels = [r['name'] for r in rows if r.get('delete')]
+        dr = call('RenameHmiTags dry run (script lines)', 'RenameHmiTags', {'softwarePath': sp, 'renames': tags.renames(rows),
+                                                                             'dryRun': True}) if tags.renames(rows) else None
+        dd = call('DeleteHmiTags dry run (usages)', 'DeleteHmiTags', {'softwarePath': sp, 'names': ';'.join(dels), 'dryRun': True,
+                                                                       'checkUsages': True}) if dels else None
+        return bad + tags.hmi_usage(dr, dd), bound
+    bad += tags.check_plc_before(u, tags.items(call('GetTags (before, isSafety)', 'GetTags', {'softwarePath': sp})))
+    dry = call('RenameTags dry run (fail-safe users, free names)', 'RenameTags',
+               {'softwarePath': sp, 'renames': tags.renames(rows, identity=True), 'dryRun': True})
+    bad += tags.check_failsafe([r['name'] for r in rows], dry)
+    for r in rows:
+        if r.get('delete'):
+            w = call('WhereUsed %s' % r['name'], 'WhereUsed', {'softwarePath': sp, 'name': tags.tag_path(u, r['name']), 'kind': 'tag'})
+            bad += [x for x in [tags.users(r['name'], w, dry)] if x]
+    moved = [r for r in rows if 'new_name' in r or r.get('delete')]
+    hmis = tags.hmi_devices(root, u['project']) if moved else []
+    answers = {h: call('GetHmiTags %s (bindings)' % h, 'GetHmiTags', {'softwarePath': h}) for h in hmis}
+    for r in moved:
+        b = tags.bound_now(r['name'], answers)
+        if r.get('delete') and b:
+            bad.append('%s: HMI tag(s) %s point at it — rebind or delete them first' % (r['name'], ', '.join(b)))
+        elif b:
+            bound[r['name']] = b
+    return bad, bound
+
+
+def _hmi_tags_safety(root, u, call, plc_sp):
+    """HMI rows that point at the PLC: refused when the target is an F-DB, a safety tag, a tag fail-safe blocks use, or
+    unknown (not a block of the export, not a PLC tag in TIA, no TIA settings)."""
+    targets = {r['name']: tags.plc_root(r['plc_tag']) for r in u['tags'] if r['plc_tag']}
+    if not targets:
+        return []
+    f = {b['name'].lower(): bool(b.get('f')) for b in (catalog._read_cache(p, lambda c: catalog.interface(s7dcl.read(c)))
+                                                        for p in catalog._latest(root, u['project'], '.s7dcl').values()) if b}
+    bad = ['%s → %s: an F-DB — %s' % (n, x, tags.SAFETY) for n, x in targets.items() if f.get(x.lower())]
+    plc = {n: x for n, x in targets.items() if x.lower() not in f}
+    if plc and not plc_sp:
+        return bad + ['%s → %s: no TIA settings of the PLC, so whether it is a safety tag is unknown — %s' % (n, x, tags.SAFETY)
+                      for n, x in plc.items()]
+    if plc:
+        have = {str(x.get('name') or '').lower(): x for x in tags.items(call('GetTags %s (targets of the HMI tags)' % plc_sp,
+                                                                           'GetTags', {'softwarePath': plc_sp}))}
+        bad += ['%s → %s: neither a block of the export nor a PLC tag in TIA — unknown, %s' % (n, x, tags.SAFETY)
+                for n, x in plc.items() if x.lower() not in have]
+        known = sorted({x for x in plc.values() if x.lower() in have})
+        bad += ['%s is %s — %s' % (x, 'a safety tag (F-I/O)' if have[x.lower()].get('issafety') else 'not known to be a '
+                                   'standard tag', tags.SAFETY) for x in known if have[x.lower()].get('issafety') is not False]
+        if known:
+            bad += tags.check_failsafe(known, call('RenameTags dry run (fail-safe users of %s)' % ', '.join(known), 'RenameTags',
+                                                   {'softwarePath': plc_sp, 'renames': '; '.join('%s=%s' % (x, x) for x in known),
+                                                    'dryRun': True}))
+    return bad
+
+
+def _tags_bound_after(u, call, bound):
+    """After a PLC rename: the HMI tags that pointed at the old name, read again -> notes (a WARNING when one does not point at
+    the new name). Never raises: the writes are done."""
+    notes = []
+    for old, b in bound.items():
+        new = next(r['new_name'] for r in u['tags'] if r['name'] == old)
+        try:
+            answers = {h: call('GetHmiTags %s (bindings after)' % h, 'GetHmiTags', {'softwarePath': h})
+                       for h in sorted({x.split('/')[0] for x in b})}
+        except Exception as e:
+            notes.append('WARNING: the HMI tags %s bound to %s could not be read again (%s) — check them in TIA' % (
+                ', '.join(b), old, _reason(e)[:300]))
+            continue
+        lost = [x for x in b if x not in tags.bound_now(new, answers)]
+        notes.append('WARNING: HMI tag(s) %s do not point at %s (renamed from %s) — rebind them (SetHmiTagPlcTags) or in TIA'
+                     % (', '.join(lost), new, old) if lost else 'HMI tag(s) %s point at %s' % (', '.join(b), new))
+    return notes
+
+
+def _check_tags(root, data, uid, u, body, batch=None):
+    """Tags edit: the table in the export (the newest holding it, or the given one) has the new names and comments and no
+    deleted or renamed-away tag."""
+    ts = str(body['export_ts']) if body.get('export_ts') else None
+    hit = tags.tables(root, u['project'], u['side'], ts).get((u['device'], u['table']))
+    if hit is None:
+        raise KeyError('tag table %s/%s is not in the export%s' % (u['device'], u['table'], ' ' + ts if ts else ''))
+    match, diffs = tags.check(u, tags.read(u['side'], hit[1]))
+    return _export_check(data, uid, u, body, batch, match, diffs, [], hit[0], None)
+
+
 def api_edit_state(data, uid, body):
     if not isinstance(body, dict):
         raise state.StateError('the body must be a JSON object', 400)
@@ -1044,6 +1193,9 @@ def _validate(after, f=False, root=None, project=None, before=None):
     return model.validate(after, before)
 
 
+NO_BLOCK = ('hmi_screen', 'tags')                    # edits of no block: neither the SimaticML nor the documents way
+
+
 def api_edit_detail(data, uid, width=0, root=None):
     """Change + "after" drawing with the diff, LAD rule errors, state transitions."""
     _, s, u = state.find(data, uid)
@@ -1056,6 +1208,9 @@ def api_edit_detail(data, uid, width=0, root=None):
         res['diff'] = {p['id']: 'deleted' for p in u['before']['elements']}
         res['warnings'].append('NW %d "%s" is deleted — the networks after it move up by one (NW %d → NW %d …)' % (
             u['nw'], u['title'], u['nw'] + 1, u['nw']))
+    elif u.get('kind') == 'tags':                     # P14: table · tag · name before → after · comment before → after · delete
+        res = {'diff': {}, 'drawing': None, 'elements': [], 'rungs': [], 'warnings': []}
+        res['tags_table'], res['warnings'] = tags.detail(u)
     elif u.get('kind') == 'hmi_screen':
         b = u['before'].get('screen')
         c = hmi.compare(b, u['after'])
@@ -1074,14 +1229,14 @@ def api_edit_detail(data, uid, width=0, root=None):
                             for k, old in (('title_after', 'title'), ('comment_after', 'comment_before')) if k in u}
     if _text_rows(u):                                 # P13: network · title before → after · comment before → after
         res['texts_table'] = _text_rows(u)
-    why = root and u.get('kind') != 'hmi_screen' and xml_reason(root, u, s.get('tia'))
+    why = root and u.get('kind') not in NO_BLOCK and xml_reason(root, u, s.get('tia'))
     try:
-        refused = root and u.get('kind') not in ('hmi_screen', 'interface') and xml_refused(root, u)
+        refused = root and u.get('kind') not in NO_BLOCK + ('interface',) and xml_refused(root, u)
     except Exception as e:                            # the detail must open even when the check itself breaks
         refused = 'not checked (%s)' % e if why else None
     if why:
         res['upload_via'] = 'SimaticML (%s)' % why
-    elif root and u.get('kind') != 'hmi_screen' and not refused and (s.get('tia') or {}).get('upload') != 'documents':
+    elif root and u.get('kind') not in NO_BLOCK and not refused and (s.get('tia') or {}).get('upload') != 'documents':
         res['upload_via'] = 'SimaticML (%s)' % PREFER_XML
     if refused:                                       # D10c: told at propose time, not only by the Upload
         res['warnings'].insert(0, 'Upload through SimaticML cannot write this edit: %s — %s' % (refused, (
@@ -1245,6 +1400,8 @@ def api_check_export(root, data, uid, body, batch=None):
         return _check_interface(root, data, uid, u, body)
     if u.get('kind') == 'hmi_screen':
         return _check_hmi(root, data, uid, u, body)
+    if u.get('kind') == 'tags':
+        return _check_tags(root, data, uid, u, body, batch)
     key = (root, u['project'], u['block'], str(body['export_ts']) if body.get('export_ts') else None)
     blocks = batch['blocks'] if batch is not None else {}     # the export check only reads the parsed block
     if key not in blocks:
@@ -1389,6 +1546,9 @@ def api_edit_after(data, uid, body, root=None):
             u['after'] = after
         if u.get('kind') == 'network':
             _texts_after(u, body)
+        if u.get('kind') == 'tags' and body.get('tags') is not None:
+            u['tags'] = tags.new_edit(root, u['project'], u['table'], dict(body, **{u['side']: u['device']}),
+                                      u['before']['export_ts'])['tags']
         if u.get('kind') == 'texts' and body.get('texts') is not None:
             u['texts'] = _new_texts(root, u['project'], u['block'], body, u['before']['export_ts'])['texts']
         if u.get('kind') == 'new_network':
@@ -1870,6 +2030,8 @@ def api_upload(root, data, uid, mcp, timeout=300, portal=None, compile=True):
     _upload_guard(s, lambda: _unsafe_check(data, u['project'], s, mcp, timeout, portal))
     if u.get('kind') == 'hmi_screen':
         return _upload_hmi(data, uid, u, mcp, timeout, portal)
+    if u.get('kind') == 'tags':
+        return _upload_tags(root, data, uid, u, mcp, timeout, portal)
     if _reorder_only(u):
         raise state.StateError('Upload refused before any write: %s' % REORDER_ONLY)
     tia = _tia(s, u['project'], data)
@@ -2344,6 +2506,11 @@ def api_check(root, data, uid, mcp, timeout=300):
     if u.get('kind') == 'hmi_screen':                 # the screens of the HMI into a new folder of the export root
         tool, arg, index = 'export_hmi_to_folder', {'hmiName': u['hmi'], 'include': ['screens'], 'pathPrefixes': ['Screens']}, \
             lambda: set(hmi.exports(root, project))
+    elif u.get('kind') == 'tags':                     # P14: only the edit's tag table
+        tool, arg = ('export_hmi_to_folder', {'hmiName': u['device'], 'include': ['tags'], 'pathPrefixes': ['Tags/' + u['table']]}) \
+            if u['side'] == 'hmi' else ('export_to_folder', {'plcName': u['device'], 'include': ['tagTables'],
+                                                             'pathPrefixes': ['%s/Tags/%s' % (u['device'], u['table'])]})
+        index = lambda: {t for t, _ in tags.tables(root, project, u['side']).values()}
     else:
         tia = _tia(s, project, data)
         try:                                          # PLC and group from the existing export of the block
@@ -3155,6 +3322,8 @@ def _group_view(project, gid, members):
                       'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
                      for u in members]}
     g['texts'] = [dict(r, block=u['block'], edit=u['id']) for u in members for r in _text_rows(u)]     # P13: one table
+    g['tags'] = [dict(r, table='%s %s/%s' % (u['side'].upper(), u['device'], u['table']), edit=u['id'])
+                 for u in members if u.get('kind') == 'tags' for r in u['tags']]                       # P14: one table
     g['next'] = state.STATES[low + 1] if low + 1 < len(state.STATES) and not no and not nok else None
     g['previous'] = 'Proposal' if no else 'Uploaded' if nok else state.STATES[low - 1] if low > 0 else None
     if g['f']:
@@ -3482,8 +3651,11 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
     if not_ready:
         raise state.StateError('Upload of a group only when every member is Approved: %s' % ', '.join(not_ready))
     _upload_guard(s, lambda: _unsafe_check(data, project, s, mcp, timeout, portal))
-    plc = [u for u in members if u.get('kind') != 'hmi_screen']
+    plc = [u for u in members if u.get('kind') not in NO_BLOCK]
     hmis = [u for u in members if u.get('kind') == 'hmi_screen']
+    # P14: tags first (PLCRuleSet §2: variables before the code), a tags edit that deletes after the code (it may free them)
+    first = [u for u in members if u.get('kind') == 'tags' and not any(r.get('delete') for r in u['tags'])]
+    last = [u for u in members if u.get('kind') == 'tags' and u not in first]
     tia = _tia(s, project, data) if plc else {}
     why = _upload_why(root, plc, tia, compile) if plc else None
     refused = []
@@ -3500,19 +3672,26 @@ def api_group_upload(root_of, data, gid, mcp, timeout=300, portal=None, compile=
         raise state.StateError('Upload of group %s refused before any write — %s. NOTHING WAS WRITTEN; make these members by '
                                'hand (TIA steps), then "Written by hand → Signed"' % (gid, ' · '.join(refused)))
     res, ok, via = [], True, None
-    if plc:
+    stopped = 'NOTHING WAS WRITTEN for this member: the Upload stopped before it'
+
+    def one(u):                                       # an HMI screen or a tags member, alone
+        try:
+            return (_upload_tags(root, data, u['id'], u, mcp, timeout, portal) if u.get('kind') == 'tags'
+                    else _upload_hmi(data, u['id'], u, mcp, timeout, portal))
+        except state.StateError as e:                 # e.g. another Upload took the lock: nothing written for this member
+            return {'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: %s' % e}
+    for u in first:
+        r = one(u) if ok else {'ok': False, 'message': stopped}
+        res.append({'edit': u['id'], 'ok': r['ok'], 'message': r['message']})
+        ok = r['ok']
+    if plc and ok:
         r = api_upload_plc(root, data, plc, mcp, timeout, portal, tia, why, compile)
         res += [{'edit': x, 'ok': r['ok'], 'message': r['message']} for x in r['edits']]
         ok, via = r['ok'], r['write'].get('via')
-    for u in hmis:
-        if not ok:                                    # D22: said for every member, not only for the one that failed
-            res.append({'edit': u['id'], 'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: the Upload stopped '
-                                                                  'before it'})
-            continue
-        try:
-            r = _upload_hmi(data, u['id'], u, mcp, timeout, portal)
-        except state.StateError as e:                 # e.g. another Upload took the lock: nothing written for this member
-            r = {'ok': False, 'message': 'NOTHING WAS WRITTEN for this member: %s' % e}
+    elif plc:
+        res += [{'edit': u['id'], 'ok': False, 'message': stopped} for u in plc]
+    for u in last + hmis:                             # D22: said for every member, not only for the one that failed
+        r = one(u) if ok else {'ok': False, 'message': stopped}
         res.append({'edit': u['id'], 'ok': r['ok'], 'message': r['message']})
         ok = r['ok']
     ok = len(res) == len(members) and all(x['ok'] for x in res)

@@ -40,8 +40,26 @@
           <LogicalAddress>%Q0.0</LogicalAddress>
           <Name>Horn</Name>
         </AttributeList>
+        <ObjectList>
+          <MultilingualText ID="7" CompositionName="Comment">
+            <ObjectList>
+              <MultilingualTextItem ID="8" CompositionName="Items">
+                <AttributeList>
+                  <Culture>en-US</Culture>
+                  <Text>Warning horn</Text>
+                </AttributeList>
+              </MultilingualTextItem>
+              <MultilingualTextItem ID="9" CompositionName="Items">
+                <AttributeList>
+                  <Culture>cs-CZ</Culture>
+                  <Text>Houkačka</Text>
+                </AttributeList>
+              </MultilingualTextItem>
+            </ObjectList>
+          </MultilingualText>
+        </ObjectList>
       </SW.Tags.PlcTag>
-      <SW.Tags.PlcTag ID="6" CompositionName="Tags">
+      <SW.Tags.PlcTag ID="10" CompositionName="Tags">
         <AttributeList>
           <DataTypeName>Bool</DataTypeName>
           <LogicalAddress>%M10.0</LogicalAddress>

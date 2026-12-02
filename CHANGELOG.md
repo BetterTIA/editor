@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Tags (round 19)
+- New edit kind `tags` (P14): rename / comment / delete the tags of one PLC or HMI tag table, "before" from the export;
+  a table "table · tag · name before → after · comment before → after · delete" on the edit and the group page; API, MCP
+  `propose_edit` / `update_edit` (`tags`, `hmi?`, `plc?`). The Upload goes through TIAC_Writer and checks every tag first
+  (as in the export, no safety tag / F-DB / fail-safe user — unknown is refused, a deleted tag unused, new names free,
+  HMI script lines) — nothing is written when one check fails; the HMI tags bound to a renamed PLC tag are read again
+  after it. *Check export* exports only the table. In a group: tags before the code, deletions after it.
+
 ### Proposals and states (round 17)
 - New state **Tested NOK** beside Tested (P9): from Uploaded with what did not work (required), time and the version of
   the Uploaded like Tested; `tested_nok` in the edit, MCP `set_state` / `get_edit` / `list_edits`; the Tested retention

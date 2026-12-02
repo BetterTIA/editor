@@ -700,10 +700,11 @@ function editWhere(u) {
   if (u.kind === 'texts') return `Texts of NW ${(u.texts || []).map(r => r.nw).join(', ')}`;
   if (u.kind === 'new_network') return `NW ${u.after_nw}+ (new): ${u.title || ''}`;
   if (u.kind === 'hmi_screen') return `Screen: ${u.screen}${u.new ? ' (new)' : ''}`;
+  if (u.kind === 'tags') return `${(u.side || '').toUpperCase()} tags: ${(u.tags || []).length} in ${u.table}`;
   return `NW ${u.nw}: ${u.title || ''}${u.title_after ? ' → ' + u.title_after : ''}`;
 }
-const treeKey = u => ['interface', 'new_network', 'hmi_screen', 'delete_member', 'texts'].includes(u.kind) ? u.kind + ':' + u.id : 'nw:' + u.nw;
-const treeOrder = u => ['interface', 'hmi_screen', 'delete_member', 'texts'].includes(u.kind) ? -1 : u.kind === 'new_network' ? u.after_nw + 0.5 : u.nw;
+const treeKey = u => ['interface', 'new_network', 'hmi_screen', 'delete_member', 'texts', 'tags'].includes(u.kind) ? u.kind + ':' + u.id : 'nw:' + u.nw;
+const treeOrder = u => ['interface', 'hmi_screen', 'delete_member', 'texts', 'tags'].includes(u.kind) ? -1 : u.kind === 'new_network' ? u.after_nw + 0.5 : u.nw;
 let lastState = {projects: []};
 document.addEventListener('input', e => {             // card filter of the edit tree: hides groups of other cards
   if (e.target.id !== 'card-filter') return;
@@ -800,7 +801,7 @@ async function showEdit(uid, error) {
   $('nw').innerHTML = left;
   const m = $('content');
   const btnChecked = d.next === 'Checked' && !d.checked_allowed;
-  const canTia = d.tia || u.kind === 'hmi_screen';      // an HMI edit names its HMI itself
+  const canTia = d.tia || u.kind === 'hmi_screen' || u.kind === 'tags' && u.side === 'hmi';      // an HMI edit names its HMI itself
   const language = d.language || 'LAD';
   const at = stateRank(u.state);
   const checks = u.checks || [], last = checks[checks.length - 1];
@@ -819,11 +820,12 @@ async function showEdit(uid, error) {
     (u.state === 'Approved' ? (u.f ? `<span class="fblock">⚠ F-block: change it by hand following the TIA steps below</span>`
       : `<button id="upload" class="tia" ${canTia && !d.upload_note ? '' : 'disabled'} title="${esc(d.upload_note || (!canTia ? 'fill in the TIA settings for the project first'
           : u.kind === 'hmi_screen' ? 'TIAC_Writer sets the changed attributes and tag dynamizations of the screen items → Signed'
+          : u.kind === 'tags' ? 'TIAC_Writer checks every tag in TIA first (as before, no safety tag, a deleted tag unused, new names free — nothing is written when one fails), then renames, sets comments and deletes → Signed'
           : 'TIAC_Writer writes the network into the TIA project (export block → replace network → import Override) → Signed'))}">Upload to TIA</button>` +
-        (u.kind !== 'hmi_screen' ? `<button id="upload-nc" class="tia" ${canTia && !d.upload_note ? '' : 'disabled'} title="for blocks CompileBlock cannot compile after a re-import: import through SimaticML without any compile → Signed &quot;waiting for Rebuild all&quot;; then Rebuild all in TIA">Upload without compile</button>` : '') +
+        (!['hmi_screen', 'tags'].includes(u.kind) ? `<button id="upload-nc" class="tia" ${canTia && !d.upload_note ? '' : 'disabled'} title="for blocks CompileBlock cannot compile after a re-import: import through SimaticML without any compile → Signed &quot;waiting for Rebuild all&quot;; then Rebuild all in TIA">Upload without compile</button>` : '') +
         (d.upload_note ? `<span class="fblock">⚠ ${esc(d.upload_note)}</span>` : d.upload_via ? `<span class="hint">via ${esc(d.upload_via)}</span>` : '')) : '') +
     (u.state === 'Signed' ? `<button id="check" class="tia check" ${canTia ? '' : 'disabled'} title="${canTia ? 'TIAC_Reader exports it and compares it with the proposal; on a match → Checked' : 'fill in the TIA settings for the project first'}">Check in TIA</button>` : '') +
-    (u.state === 'Proposal' ? (['interface', 'delete_network', 'delete_member', 'texts'].includes(u.kind) ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
+    (u.state === 'Proposal' ? (['interface', 'delete_network', 'delete_member', 'texts', 'tags'].includes(u.kind) ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
     `<button id="del-edit" class="danger" title="removes the edit from the editor${u.group ? ' (it leaves its group)' : ''}; TIA is not touched">Delete edit${DELETABLE.includes(u.state) ? '' : ' (written to TIA)'}</button>` +
     `<span class="progress" id="progress"></span>` +
     `</div>` + disapproveHtml(u.state, u.disapproved) + testedNokHtml(u.state, u.tested_nok) +
@@ -836,9 +838,11 @@ async function showEdit(uid, error) {
     d.warnings.map(v => `<div class="warning">⚠ ${esc(v)}</div>`).join('') +
     (d.texts_table ? `<details class="panel" open><summary>Network texts <span class="sum">${d.texts_table.length} network(s): title / comment before → after</span></summary>` +
       `<div class="body">${textsTable(d.texts_table)}</div></details>` : '') +
+    (d.tags_table ? `<details class="panel" open><summary>Tags <span class="sum">${esc((u.side || '').toUpperCase())} ${esc(u.device || '')} · table ${esc(u.table || '')}: name / comment before → after · delete</span></summary>` +
+      `<div class="body">${tagsTable(d.tags_table.map(r => Object.assign({table: u.table}, r)))}</div></details>` : '') +
     (d.screen_diff ? hmiDiffHtml(u, d) : d.interface ? `<details class="panel" open><summary>Interface <span class="sum">section ${esc(d.interface.section)}: before / after</span>` +
       `<span class="legend">${u.kind === 'delete_member' ? '<span class="s">deleted</span>' : '<span class="p">added</span>'}</span></summary><div class="body">${interfaceHtml(d.interface)}</div></details>`
-    : u.kind === 'texts' ? ''
+    : ['texts', 'tags'].includes(u.kind) ? ''
     : `<details class="panel" open><summary>Model <span class="sum">${u.kind === 'new_network' ? `new ${esc(u.language || '')} network after NW ${u.after_nw}` : u.kind === 'delete_network' ? `NW ${u.nw} before → nothing (deleted)` : '"after" against the export'}</span>` +
     `<span class="legend"><span class="p">added</span><span class="z">changed</span><span class="s">deleted</span></span></summary><div class="body canvas-body" id="model"></div></details>`) +
     `<details class="panel checks" open><summary>Export checks <span class="sum">${checks.length ? `${checks.length} · latest ${last.match ? 'match' : 'mismatch'}` : 'none yet'}</span></summary><div class="body">` +
@@ -1036,6 +1040,8 @@ async function showGroup(gid, message) {
       `</div>`).join('') + `</div></details>` +
     (g.texts && g.texts.length ? `<details class="panel" open><summary>Network texts <span class="sum">${g.texts.length} network(s) in the group: title / comment before → after</span></summary>` +
       `<div class="body">${textsTable(g.texts, true)}</div></details>` : '') +
+    (g.tags && g.tags.length ? `<details class="panel" open><summary>Tags <span class="sum">${g.tags.length} tag(s) in the group: name / comment before → after · delete</span></summary>` +
+      `<div class="body">${tagsTable(g.tags, true)}</div></details>` : '') +
     `<details class="panel" id="procedure-panel" open hidden><summary>TIA steps <span class="sum">all members, in order</span>` +
     `<span class="end"><button id="procedure-copy" class="small" title="copies the markdown">Copy</button></span></summary><div class="body checks procedure" id="procedure"></div></details>`;
   for (const b of document.querySelectorAll('button[data-gstate]')) b.onclick = async () => {
@@ -1083,6 +1089,14 @@ function textsTable(rows, group) {
   return `<table class="ttab"><tr>${group ? '<th>Edit</th><th>Block</th>' : ''}<th>NW</th><th>Title before → after</th><th>Comment before → after</th></tr>` +
     rows.map(r => `<tr>${group ? `<td><a href="?edit=${enc(r.edit)}">${esc(r.edit)}</a></td><td>${esc(r.block)}</td>` : ''}<td>${r.nw}</td>` +
       `<td>${cell(r.title, r.title_after, 'title_after' in r)}</td><td>${cell(r.comment_before, r.comment_after, 'comment_after' in r)}</td></tr>`).join('') + `</table>`;
+}
+// P14: table · tag · name before → after · comment before → after · delete (edit column in the group view)
+function tagsTable(rows, group) {
+  const cell = (a, b, changed) => changed ? `<span class="old">${esc(a || '(none)')}</span> → <b class="new">${esc(b || '(none)')}</b>` : esc(a || '');
+  return `<table class="ttab"><tr>${group ? '<th>Edit</th>' : ''}<th>Table</th><th>Tag</th><th>Name before → after</th><th>Comment before → after</th><th>Delete</th></tr>` +
+    rows.map(r => `<tr>${group ? `<td><a href="?edit=${enc(r.edit)}">${esc(r.edit)}</a></td>` : ''}<td>${esc(r.table || '')}</td>` +
+      `<td>${esc(r.type || '')} ${esc(r.address || r.plc_tag || '')}</td><td>${r.delete ? `<span class="old">${esc(r.name)}</span>` : cell(r.name, r.new_name, 'new_name' in r)}</td>` +
+      `<td>${cell(r.comment_before, r.comment_after, 'comment_after' in r)}</td><td>${r.delete ? '<b class="old">delete</b>' : ''}</td></tr>`).join('') + `</table>`;
 }
 function interfaceHtml(x) {
   const table = rows => `<table><tr><th>Name</th><th>Data type</th><th>Start value</th><th>Comment</th></tr>` +

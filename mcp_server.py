@@ -119,8 +119,8 @@ def get_edit(e, a):
 
 
 KIND_FIELDS = {'network': ('nw',), 'interface': ('section', 'members'), 'new_network': ('after_nw', 'title', 'after'),
-               'delete_network': ('nw',), 'delete_member': ('names',), 'texts': ('texts',)}
-OPTIONAL = ('after', 'comment', 'language', 'title_after', 'comment_after')
+               'delete_network': ('nw',), 'delete_member': ('names',), 'texts': ('texts',), 'tags': ('tags',)}
+OPTIONAL = ('after', 'comment', 'language', 'title_after', 'comment_after', 'hmi', 'plc')
 
 
 def propose_edit(e, a, client=None):
@@ -141,7 +141,7 @@ def propose_edit(e, a, client=None):
 def update_edit(e, a):
     r = e.req('POST', '/api/edits/%s/after' % q(a['id']),
               {k: a.get(k) for k in ('after', 'note', 'section', 'members', 'title', 'comment', 'title_after', 'comment_after',
-                                     'texts')})
+                                     'texts', 'tags')})
     return {'id': r['edit']['id'], 'state': r['edit']['state'], 'errors': r['errors']}
 
 
@@ -328,6 +328,12 @@ NAMES = {'type': 'array', 'items': S, 'description': 'delete_member: names of in
 TEXTS = {'type': 'array', 'description': 'texts: title / comment changes of many networks of the block ("" or missing = keep)',
          'items': {'type': 'object', 'required': ['nw'], 'properties': {'nw': I, 'title_after': TITLE_AFTER,
                                                                        'comment_after': COMMENT_AFTER}}}
+TAGS = {'type': 'array', 'description': 'tags: the tags of the table `block` to change, each one: a new name and/or a new comment '
+                                        '(PLC only), or delete: true (only an unused tag; the Upload checks it in TIA)',
+        'items': {'type': 'object', 'required': ['name'], 'properties': {
+            'name': S, 'new_name': {'type': 'string', 'description': 'unique in the PLC / HMI'},
+            'comment_after': {'type': 'string', 'description': 'PLC tags: the new comment (its first language)'},
+            'delete': B}}}
 
 TOOLS = [
     ('list_projects', 'Projects in the editor with their exports, edits by state and the TIA Portal status.',
@@ -350,11 +356,16 @@ TOOLS = [
                      'kind "delete_network": delete network nw (the networks after it move up). '
                      'kind "delete_member": delete interface members (names, one section) no network uses any more. '
                      'kind "texts": new titles / comments of many networks of the block in one edit (texts). '
+                     'kind "tags": rename / comment / delete tags of one tag table — block = the table path (e.g. '
+                     '"Default tag table"), hmi = the HMI device for an HMI tag table, plc = the PLC when several have the '
+                     'table; a safety tag is refused by the Upload. '
                      'Returns the id, LAD/FBD rule errors and warnings (e.g. a #operand missing from the interface). '
                      'A human reviews and approves it in the editor.',
      _schema({'project': S, 'round': {'type': 'string', 'description': 'round / topic the edit belongs to'},
               'block': S, 'kind': KIND, 'nw': I, 'after': MODEL, 'note': S,
-              'section': SECTION, 'members': MEMBERS, 'names': NAMES, 'texts': TEXTS,
+              'section': SECTION, 'members': MEMBERS, 'names': NAMES, 'texts': TEXTS, 'tags': TAGS,
+              'hmi': {'type': 'string', 'description': 'tags: the HMI device of an HMI tag table (missing = a PLC tag table)'},
+              'plc': {'type': 'string', 'description': 'tags: the PLC (export folder) when several PLCs have the table'},
               'after_nw': {'type': 'integer', 'minimum': 0, 'description': 'new_network: the network it follows (0 = at the start)'},
               'title': {'type': 'string', 'description': 'new_network: title (unique in the block)'},
               'comment': {'type': 'string', 'description': 'new_network: network comment'},
@@ -363,8 +374,9 @@ TOOLS = [
               'by': {'type': 'string', 'description': 'author shown in the history (default: the client name)'}},
              ['project', 'round', 'block']), propose_edit),
     ('update_edit', 'Change a Proposal: the "after" model of a network edit, the members/section of an interface edit, '
-                    'the texts of a texts edit, and the note. A Disapproved edit goes back to Proposal with the change.',
-     _schema({'id': S, 'after': MODEL, 'note': S, 'section': SECTION, 'members': MEMBERS, 'texts': TEXTS,
+                    'the texts of a texts edit, the tags of a tags edit, and the note. A Disapproved edit goes back to '
+                    'Proposal with the change.',
+     _schema({'id': S, 'after': MODEL, 'note': S, 'section': SECTION, 'members': MEMBERS, 'texts': TEXTS, 'tags': TAGS,
               'title': {'type': 'string', 'description': 'new_network: title'},
               'comment': {'type': 'string', 'description': 'new_network: comment'},
               'title_after': TITLE_AFTER, 'comment_after': COMMENT_AFTER}, ['id']), update_edit),

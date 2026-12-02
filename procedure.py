@@ -7,6 +7,7 @@ import model
 import diff
 import fbd
 import hmi
+import tags
 
 N = '⟦unverified⟧'
 # command -> (text for the step, source in the V21 help)
@@ -57,11 +58,13 @@ def where(u):
         return 'Interface: −%d %s' % (len(u.get('members') or []), u.get('section'))
     if u.get('kind') == 'texts':
         return 'Texts of NW %s' % ', '.join(str(r['nw']) for r in u.get('texts') or [])
+    if u.get('kind') == 'tags':
+        return tags.where(u)
     return 'NW %s: %s%s' % (u['nw'], u.get('title') or '(no title)', ' → %s' % u['title_after'] if u.get('title_after') else '')
 
 
 def header(u):
-    return '%s · %s' % (block_name(u), where(u))
+    return where(u) if u.get('kind') == 'tags' else '%s · %s' % (block_name(u), where(u))
 
 
 def _c(x):
@@ -321,6 +324,19 @@ def procedure(u):
                 inner.append('NW %s: rename the network title to **%s** (click the title line of the network and type).' % (r['nw'], r['title_after']))
             if r.get('comment_after'):
                 inner.append('NW %s: change the network comment to “%s” (the comment line below the title).' % (r['nw'], r['comment_after']))
+    elif u.get('kind') == 'tags':
+        steps = ['Open %s → **%s** → tag table **%s**.' % (u['device'], 'PLC tags' if u['side'] == 'plc' else 'HMI tags', u['table'])]
+        inner = []
+        for r in u.get('tags') or []:
+            if r.get('comment_after') is not None:
+                inner.append('Tag %s: set the comment to “%s”.' % (_c(r['name']), r['comment_after']))
+            if r.get('new_name'):
+                inner.append('Tag %s: rename it to %s (the Name cell).' % (_c(r['name']), _c(r['new_name'])))
+            if r.get('delete'):
+                inner.append('Tag %s: check it is used nowhere (right-click → **Cross-references**), then delete the row.' % _c(r['name']))
+        if any(r.get('hmi_bound') for r in u.get('tags') or []):
+            inner.append('Check the HMI tags that pointed at a renamed PLC tag: %s.' % ', '.join(
+                x for r in u['tags'] for x in r.get('hmi_bound') or []))
     elif u.get('kind') == 'new_network':
         empty = {'language': 'FBD', 'elements': []} if fbd.is_fbd(u['after']) else {'elements': [], 'rungs': []}
         if u['after_nw']:
@@ -346,6 +362,8 @@ def procedure(u):
                      '**Safety Administration** (exact name of the compile command %s).' % N)
     steps.append(('Save the project, take a snapshot (it dumps the HMI too) and press "Check export" (`python check.py --edit %s`).'
                   if u.get('kind') == 'hmi_screen' else
+                  'Save the project, take a snapshot and press "Check export" (`python check.py --edit %s`).'
+                  if u.get('kind') == 'tags' else
                   'Save the project, export the block with the Reader and run `python check.py --edit %s` '
                   '(or the "Check export" button).') % u.get('id', ''))
     md = '### TIA steps — %s\n' % hl + ''.join('%d. %s\n' % (i + 1, k) for i, k in enumerate(steps))

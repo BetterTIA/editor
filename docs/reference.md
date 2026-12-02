@@ -210,6 +210,7 @@ in the tree under its block.
 | `delete_network` | `nw` (LAD or FBD) | `NW 5: <title> (deleted)` |
 | `delete_member` | `names: ["Aux", …]` (one section) | `Interface: −2 Static` |
 | `texts` | `texts: [{nw, title_after?, comment_after?}]` (many networks of the block) | `Texts of NW 1, 3, 8` |
+| `tags` | `block` = tag table path, `tags: [{name, new_name?, comment_after?, delete?}]`, `hmi?` (HMI device = an HMI tag table), `plc?` (when several PLCs have the table) | `PLC tags: 3 in Default tag table` |
 
 Stored fields per kind (all edits: `id, project, round, kind, block, block_kind, block_number, f, author, time, state,
 note, history, checks, writes?, group?`):
@@ -220,7 +221,10 @@ note, history, checks, writes?, group?`):
 - `delete_network`: `nw, title, comment_before, language, before {model, export_ts}, gap {prev, next, between}` (the
   nearest titled networks around it and how many networks lie between them, the deleted one included);
 - `delete_member`: `nw: null, section, members` (as in the export), `before {interface, export_ts}`;
-- `texts`: `nw: null, texts: [{nw, title, comment_before, title_after?, comment_after?}], before {export_ts}`.
+- `texts`: `nw: null, texts: [{nw, title, comment_before, title_after?, comment_after?}], before {export_ts}`;
+- `tags`: `nw: null, table, side (plc|hmi), device, tags: [{name, type, address, comment_before, culture, new_name?,
+  comment_after?, delete?, hmi_bound?}]` (PLC) or `[{name, type, plc_tag, connection, new_name?, delete?}]` (HMI),
+  `before {export_ts}`.
 
 **Deleting a network** (D26 / P12): the edit page draws the network with every element deleted (red, dashed) and warns
 that the networks after it move up by one (NW 6 → NW 5 …). A title that occurs twice in the block is refused (400): the
@@ -241,6 +245,25 @@ table *network · title before → after · comment before → after* (a `networ
 is a row too). The new titles must stay unique in the block (400). Written only through SimaticML (every network's
 texts in the same import, each network found by its title); *Check export*: every network has its new title / comment.
 `GET /api/edits/<id>` → `texts_table`, `GET /api/groups/<id>` → `texts: [{edit, block, nw, title, title_after?, …}]`.
+
+**Tags** (P14): one edit renames tags, changes PLC tag comments (the first language of the export, written in that
+culture) or deletes unused tags of one PLC tag table (`<PLC>\Tags\…\<table>.xml`) or HMI tag table (`<HMI>\Tags\…\<table>.json`).
+The proposal refuses (400) an unknown tag, a new name taken in the table's device (unless renamed away in the same edit) or
+twice in the edit, delete together with a rename / comment, an HMI comment (the Writer has no HMI tag comment) and the
+deletion of a PLC tag that HMI tags of the export point at; `hmi_bound` names the HMI tags bound to a renamed PLC tag
+(warned on the edit page). The edit page and the group page show *table · tag · name before → after · comment before →
+after · delete* (`tags_table`, group `tags: [{edit, table, name, …}]`). **Upload** only through TIAC_Writer; before the
+first write it reads and dry-runs: PLC — `GetTags` (each tag still as in the export: table, type, address, comment;
+`isSafety` must be `false`, missing = refused), `RenameTags` dry run with every tag of the edit (`x=x` for the
+unrenamed: fail-safe users, free names), `WhereUsed` for each deletion (any user = refused), `GetHmiTags` of every HMI
+of the export (a deleted tag still bound = refused, a renamed one is read again after the writes and a WARNING names the
+HMI tags that do not point at the new name); HMI — `GetHmiTags` (as in the export), the PLC target of each tag (an F-DB of
+the export, a safety tag, a tag fail-safe blocks use, or unknown = refused), `RenameHmiTags` / `DeleteHmiTags` dry runs
+(a script line holding the name, or a deleted tag still used = refused). Then `SetTagComment`, `RenameTags` (never
+`allowFailsafe`), `DeleteTag` / `RenameHmiTags`, `DeleteHmiTags`. A failed pre-check: NOTHING WAS WRITTEN; a failed write:
+WRITTEN PARTIALLY with the calls done. No SaveProject (save in TIA). *Check export*: the Reader exports only the table
+(`include: tagTables` / `tags`); every new name and comment present, every old and deleted name gone. In a group the tags
+edits without deletions go before the code, those with deletions after it.
 
 **Shapes the Upload does not write** (D28): a network edit whose logic changes and whose "after" holds a `PID_…`
 technology instruction, or a math box (ADD, SUB, MUL, DIV, MOD, NEG, ABS, INC, DEC, CALCULATE, EXPT, SQR, SQRT) on a
@@ -954,8 +977,8 @@ error of the editor = `isError: true` with its message):
 | `get_network` | `project`, `block`, `nw`, `export_ts?` | `/api/network` without the SVG geometry: `elements`, `rungs`/`wires` (LAD) or `signals` (FBD), `title`, `comment`, `language`, `f`, `as_lad?` |
 | `list_edits` | `project?`, `state?` | edit summaries `{id, project, round, block, nw, title, language, f, state, author, time, note, last_check}` |
 | `get_edit` | `id` | `edit` (before/after, checks, writes, history), `diff`, `errors`, `warnings`, `next`/`previous`, `checked_allowed`, `tia`, `procedure` (markdown), `url` |
-| `propose_edit` | `project`, `round`, `block`, `kind?` + per kind: `nw`, `after?`, `title_after?`, `comment_after?` (network) · `section`, `members` (interface) · `after_nw`, `title`, `after`, `comment?`, `language?` (new_network) · `nw` (delete_network) · `names` (delete_member) · `texts` (texts); `note?`, `by?` | new edit in state **Proposal** (`POST /api/edits`, author = `by` or the client name) → `{id, state, errors, warnings, url}`; `errors` = the LAD/FBD rules of `/api/layout`, `warnings` include the #operand warning |
-| `update_edit` | `id`, `after?`, `note?`, `section?`, `members?`, `title?`, `comment?`, `title_after?`, `comment_after?` | changes a Proposal (a Disapproved edit goes back to Proposal) → `{id, state, errors}` |
+| `propose_edit` | `project`, `round`, `block`, `kind?` + per kind: `nw`, `after?`, `title_after?`, `comment_after?` (network) · `section`, `members` (interface) · `after_nw`, `title`, `after`, `comment?`, `language?` (new_network) · `nw` (delete_network) · `names` (delete_member) · `texts` (texts) · `tags`, `hmi?`, `plc?` (tags, `block` = the tag table); `note?`, `by?` | new edit in state **Proposal** (`POST /api/edits`, author = `by` or the client name) → `{id, state, errors, warnings, url}`; `errors` = the LAD/FBD rules of `/api/layout`, `warnings` include the #operand warning |
+| `update_edit` | `id`, `after?`, `note?`, `section?`, `members?`, `title?`, `comment?`, `title_after?`, `comment_after?`, `texts?`, `tags?` | changes a Proposal (a Disapproved edit goes back to Proposal) → `{id, state, errors}` |
 | `delete_edit` | `id`, `force?` | `DELETE /api/edits/<id>` (`force: true` = `?force=1`, also an edit written to TIA; only on a person's explicit instruction) |
 | `cleanup_edits` | `project?`, `states?`, `group?`, `card?`, `older_than_days?`, `all?`, `dry_run?` (default true), `force?` | `POST /api/cleanup` |
 | `create_group` | `edit_ids`, `name?`, `card?`, `card_title?` | `POST /api/groups` → the group + `url` |

@@ -12,6 +12,12 @@ SetHmiDynamizationTag, SetHmiItemDynamization, CreateHmiScreenItems, DeleteHmiSc
 copied to <state>\\HMI_1\\Screens and changed there; answers in the Writer's JSON shape, a tag must be an HMI tag of the
 sample; --fail-hmi NAME refuses item NAME, --fail-hmi-write NAME skips it only when written), GetHmiTags,
 RenameHmiScreen / SetHmiTagPlcTags (only answer), CompileHmi.
+Tags (P14): GetTags, RenameTags (dry run: usedByFailsafe / userCount from the sample blocks that name the tag; a taken name
+fails), SetTagComment, DeleteTag, WhereUsed on the PLC tags (<state>\plc_tags.json, first from the sample tag table);
+GetHmiTags, RenameHmiTags (dry run: usages, --hmi-script NAME = a script line holds NAME), DeleteHmiTags (dry run: the
+screens / alarms of the sample that name it) on <state>\HMI_1\Tags. --safety-tag NAME: isSafety true; --no-safety-info:
+GetTags without isSafety (an older Writer); --hmi-follows: a PLC rename repoints the HMI tags (else they keep the old name).
+The Reader's export_to_folder with include tagTables writes the table from the state as SimaticML.
 Writer, SimaticML (E4/E5/E7): ExportXmlBlock copies <block>.xml (from --state after an import, else from --xml-sample) and
 answers {contentHash}; ImportXmlBlock checks expectedContentHash against the current file ('state_changed'), copies the file
 to --state and appends to imports.jsonl; GetBlockInfo answers the OB attributes (Number, SecondaryType, CyclicTime) of the
@@ -47,6 +53,8 @@ import time
 from datetime import datetime, timedelta
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(ROOT))
+import tags as tags_mod                                  # noqa: E402 — the editor's reader of SimaticML tag tables
 SAMPLE = os.path.join(ROOT, 'samples', 'Demo_Line', '20261012-120000', 'PLC_1', 'Blocks')
 SAMPLE_HMI = os.path.join(ROOT, 'samples', 'Demo_Line', '20261012-120000', 'HMI_1')
 SAMPLE_XML = os.path.join(ROOT, 'samples', 'simaticml', 'tia')
@@ -285,8 +293,8 @@ def writer(a, nm, arg):
         return set_hmi(a, nm, arg)
     if nm in ('CreateHmiScreenItems', 'DeleteHmiScreenItems'):
         return hmi_batch(a, nm, arg)
-    if nm == 'GetHmiTags':
-        return json.dumps({'tags': [dict(t, table='Default tag table') for t in _hmi_tags()]})
+    if nm in TAG_TOOLS:
+        return tag_tool(a, nm, arg)
     if nm in ('RenameHmiScreen', 'SetHmiTagPlcTags'):
         return '%s%s (fake): %s' % ('dry run: ' if arg.get('dryRun', True) else '', nm, json.dumps(arg))
     if nm == 'CompileHmi':
@@ -376,9 +384,163 @@ def _screen(a, arg):
         return p, json.load(f)
 
 
-def _hmi_tags():
-    with open(os.path.join(SAMPLE_HMI, 'Tags', 'Default tag table.json'), encoding='utf-8') as f:
+def _hmi_tags(a=None):
+    p = os.path.join(a.state, 'HMI_1', 'Tags', 'Default tag table.json') if a else ''
+    with open(p if p and os.path.exists(p) else os.path.join(SAMPLE_HMI, 'Tags', 'Default tag table.json'), encoding='utf-8') as f:
         return json.load(f)['tags']
+
+
+# ---------- tags (P14) ----------
+
+TAG_TOOLS = ('GetTags', 'RenameTags', 'SetTagComment', 'DeleteTag', 'WhereUsed', 'GetHmiTags', 'RenameHmiTags', 'DeleteHmiTags')
+SAMPLE_TAGS = os.path.join(ROOT, 'samples', 'Demo_Line', '20261012-120000', 'PLC_1', 'Tags', 'Default tag table.xml')
+
+
+def plc_tags(a):
+    """[{name, type, address, comment, comments, culture, table, users}] — users = sample blocks that name the tag."""
+    p = os.path.join(a.state, 'plc_tags.json')
+    if os.path.exists(p):
+        with open(p, encoding='utf-8') as f:
+            return json.load(f)
+    blocks = {os.path.basename(x)[:-6]: open(x, encoding='utf-8-sig').read()
+              for x in glob.glob(os.path.join(a.sample, '**', '*.s7dcl'), recursive=True)}
+    return [dict(t, table='Default tag table', users=sorted(b for b, s in blocks.items() if '"%s"' % t['name'] in s))
+            for t in tags_mod.plc_table(SAMPLE_TAGS)]
+
+
+def _fail_safe_blocks(a):
+    return {os.path.basename(x)[:-6] for x in glob.glob(os.path.join(a.sample, '**', '*.s7dcl'), recursive=True)
+            if 'S7_Safety := "TRUE"' in open(x, encoding='utf-8-sig').read()}
+
+
+def _pairs(v):
+    return [tuple(x.strip() for x in p.split('=')) for p in v.split(';') if p.strip()]
+
+
+def _hmi_usages(a, name):
+    """The sample screens / alarms that name an HMI tag -> {Dynamizations?, Alarms?}."""
+    d = {}
+    scr = [os.path.basename(x)[:-5] for x in glob.glob(os.path.join(SAMPLE_HMI, 'Screens', '*.json'))
+           if '"%s"' % name in open(x, encoding='utf-8').read()]
+    if scr:
+        d['Dynamizations'] = ', '.join(scr)
+    if '"raisedStateTag": "%s"' % name in open(os.path.join(SAMPLE_HMI, 'alarms.json'), encoding='utf-8').read():
+        d['Alarms'] = name
+    return d
+
+
+def tag_tool(a, nm, arg):
+    tg = plc_tags(a)
+    by = {t['name'].lower(): t for t in tg}
+
+    def save():
+        with open(os.path.join(a.state, 'plc_tags.json'), 'w', encoding='utf-8') as f:
+            json.dump(tg, f, ensure_ascii=False)
+
+    def find_path(path):
+        t = by.get(path.split('/')[-1].lower())
+        if not t or t['table'] != '/'.join(path.split('/')[:-1]):
+            raise ValueError("Tag not found at '%s'. Use 'GetTags' to list the available tags. (fake)" % path)
+        return t
+    if nm == 'GetTags':
+        return json.dumps({'message': '%d tag(s) (fake)' % len(tg), 'items': [dict({
+            'name': t['name'], 'tableName': t['table'], 'path': '%s/%s' % (t['table'], t['name']), 'dataTypeName': t['type'],
+            'logicalAddress': t['address'], 'comment': t['comment'] or None},
+            **({} if a.no_safety_info else {'isSafety': t['name'] == a.safety_tag})) for t in tg]})
+    if nm == 'RenameTags':
+        pairs, f = _pairs(arg['renames']), _fail_safe_blocks(a)
+        moving = {o.lower() for o, _ in pairs}
+        for o, n in pairs:
+            if o.lower() not in by:
+                raise ValueError('No PLC tag named: %s (fake)' % o)
+            if n.lower() in by and n.lower() not in moving:
+                raise ValueError("The name '%s' is already used by an object that is not part of this batch. (fake)" % n)
+        items = [{'kind': 'tag', 'path': '%s/%s' % (by[o.lower()]['table'], o), 'oldName': by[o.lower()]['name'], 'newName': n,
+                  'failsafe': False, 'usedByFailsafe': [b for b in by[o.lower()]['users'] if b in f],
+                  'userCount': len(by[o.lower()]['users'])} for o, n in pairs]
+        if not arg.get('dryRun', True):
+            if any(i['usedByFailsafe'] for i in items) and not arg.get('allowFailsafe'):
+                raise ValueError('This would change the safety program (fake)')
+            for o, n in pairs:
+                by[o.lower()]['name'] = n
+            save()
+            if a.hmi_follows:
+                p, s = _hmi_tags_file(a)
+                for x in s['tags']:
+                    for o, n in pairs:
+                        if tags_mod.plc_root(x.get('plcTag')).lower() == o.lower():
+                            x['plcTag'] = '"%s"' % n + x['plcTag'][len(tags_mod.plc_root(x['plcTag'])) + 2:]
+                _save(p, s)
+        return json.dumps({'dryRun': arg.get('dryRun', True), 'applied': not arg.get('dryRun', True), 'itemCount': len(items),
+                           'items': items, 'warnings': []})
+    if nm == 'SetTagComment':
+        t = find_path(arg['tagPath'])
+        t['comment'] = arg['comment']
+        t.setdefault('comments', {})[arg.get('culture') or t.get('culture') or 'en-US'] = arg['comment']
+        save()
+        return json.dumps({'dryRun': False, 'applied': True, 'changeCount': 1, 'message': '1 tag comment(s) changed (fake)'})
+    if nm == 'DeleteTag':
+        tg.remove(find_path(arg['tagPath']))
+        save()
+        return json.dumps({'message': "Tag '%s' deleted (fake)" % arg['tagPath']})
+    if nm == 'WhereUsed':
+        t = find_path(arg['name'])
+        return json.dumps({'path': arg['name'], 'kind': 'tag', 'items': [{'usedBy': b, 'path': b} for b in t['users']],
+                           'meta': {'userCount': len(t['users'])}})
+    p, s = _hmi_tags_file(a)
+    hb = {x['name'].lower(): x for x in s['tags']}
+    if nm == 'GetHmiTags':
+        return json.dumps({'items': [dict(t, table='Default tag table') for t in s['tags']]})
+    dry = arg.get('dryRun', True)
+    if nm == 'RenameHmiTags':
+        pairs = _pairs(arg['renames'])
+        for o, n in pairs:
+            if o.lower() not in hb or n.lower() in hb and n.lower() not in {x.lower() for x, _ in pairs}:
+                raise ValueError('cannot rename %s to %s (fake)' % (o, n))
+        if not dry:
+            for o, n in pairs:
+                hb[o.lower()]['name'] = n
+            _save(p, s)
+        return json.dumps({'dryRun': dry, 'applied': not dry, 'changeCount': len(pairs), 'warnings': [],
+                           'usages': [{'screen': 'Manual', 'item': 'Btn', 'where': 'event Tapped', 'kind': 'script',
+                                       'text': "Tags('%s').Write(1)" % o} for o, _ in pairs if o == a.hmi_script]})
+    if nm == 'DeleteHmiTags':
+        res = [{'name': n, 'ok': n.lower() in hb, 'message': '' if n.lower() in hb else 'no HMI tag of this name',
+                'details': _hmi_usages(a, n) if arg.get('checkUsages', True) else {}} for n in arg['names'].split(';') if n]
+        if not dry:
+            s['tags'] = [x for x in s['tags'] if x['name'] not in [r['name'] for r in res if r['ok']]]
+            _save(p, s)
+        ok = sum(r['ok'] for r in res)
+        return json.dumps({'dryRun': dry, 'applied': not dry, 'okCount': ok, 'failedCount': len(res) - ok, 'items': res})
+    raise ValueError('unknown tag tool %s (fake)' % nm)
+
+
+def _hmi_tags_file(a):
+    p = os.path.join(a.state, 'HMI_1', 'Tags', 'Default tag table.json')
+    if not os.path.exists(p):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        shutil.copyfile(os.path.join(SAMPLE_HMI, 'Tags', 'Default tag table.json'), p)
+    with open(p, encoding='utf-8') as f:
+        return p, json.load(f)
+
+
+def tag_table_xml(tg):
+    """The PLC tags of the fake as a SimaticML tag table (the shape of a V21 export, comments in their cultures)."""
+    from xml.sax.saxutils import escape as x
+    out = ['<?xml version="1.0" encoding="utf-8"?>', '<Document>', '  <Engineering version="V21" />',
+           '  <SW.Tags.PlcTagTable ID="0">', '    <AttributeList>', '      <Name>Default tag table</Name>', '    </AttributeList>',
+           '    <ObjectList>']
+    for i, t in enumerate(tg, 1):
+        out += ['      <SW.Tags.PlcTag ID="%d" CompositionName="Tags">' % i, '        <AttributeList>',
+                '          <DataTypeName>%s</DataTypeName>' % x(t['type']), '          <LogicalAddress>%s</LogicalAddress>' % x(t['address']),
+                '          <Name>%s</Name>' % x(t['name']), '        </AttributeList>']
+        if t.get('comments'):
+            out += ['        <ObjectList>', '          <MultilingualText CompositionName="Comment">', '            <ObjectList>']
+            out += ['              <MultilingualTextItem CompositionName="Items"><AttributeList><Culture>%s</Culture><Text>%s</Text>'
+                    '</AttributeList></MultilingualTextItem>' % (x(c), x(v)) for c, v in t['comments'].items()]
+            out += ['            </ObjectList>', '          </MultilingualText>', '        </ObjectList>']
+        out.append('      </SW.Tags.PlcTag>')
+    return '\n'.join(out + ['    </ObjectList>', '  </SW.Tags.PlcTagTable>', '</Document>', ''])
 
 
 def _no_tag(tag):
@@ -587,6 +749,13 @@ def reader(a, nm, arg):
     if not arg.get('pathPrefixes'):
         return wrap(export_plc(a, arg))
     prefix = arg['pathPrefixes'][0].strip('/')
+    if 'tagTables' in (arg.get('include') or []):       # P14: <PLC>/Tags/<table> from the fake's tag state
+        folder = new_folder(a)
+        dst = os.path.join(folder, prefix.split('/')[0], 'Tags', 'Default tag table.xml')
+        os.makedirs(os.path.dirname(dst))
+        with open(dst, 'w', encoding='utf-8') as f:
+            f.write(tag_table_xml(plc_tags(a)))
+        return wrap(json.dumps({'exportFolder': folder, 'complete': True, 'processedItems': 1, 'totalItems': 1}))
     parts = prefix.split('/')                            # <PLC>/Blocks/<Group…>/<block>
     plc, block = parts[0], parts[-1]
     z, group = find(a, block)
@@ -627,6 +796,10 @@ def main():
     ap.add_argument('--dependent', action='store_true',
                     help='Writer: after an import every other block is inconsistent until a CompileBlock (P2)')
     ap.add_argument('--broken', help='Writer: this block is inconsistent (no export) and does not compile (P15)')
+    ap.add_argument('--safety-tag', help='Writer: GetTags reports this PLC tag as isSafety (P14)')
+    ap.add_argument('--no-safety-info', action='store_true', help='Writer: GetTags without isSafety (P14)')
+    ap.add_argument('--hmi-script', help='Writer: a script line holds this HMI tag name (RenameHmiTags dry run, P14)')
+    ap.add_argument('--hmi-follows', action='store_true', help='Writer: a PLC tag rename repoints the HMI tags (P14)')
     a = ap.parse_args()
     os.makedirs(a.state, exist_ok=True)
     fn = writer if a.role == 'writer' else reader

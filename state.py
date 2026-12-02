@@ -21,8 +21,9 @@ DISAPPROVED = 'Disapproved'
 TESTED_NOK = 'Tested NOK'
 ALL_STATES = STATES + [DISAPPROVED, TESTED_NOK]
 # what an edit changes: one network's model (and title/comment), block interface members, a new network, an HMI screen,
-# the deletion of a network or of interface members (D26 / P12), the titles / comments of many networks of a block (P13)
-KINDS = ['network', 'interface', 'new_network', 'hmi_screen', 'delete_network', 'delete_member', 'texts']
+# the deletion of a network or of interface members (D26 / P12), the titles / comments of many networks of a block (P13),
+# renames / comments / deletions of the tags of one PLC or HMI tag table (P14)
+KINDS = ['network', 'interface', 'new_network', 'hmi_screen', 'delete_network', 'delete_member', 'texts', 'tags']
 LOCK = threading.RLock()
 
 
