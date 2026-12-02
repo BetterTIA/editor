@@ -132,6 +132,7 @@ ul.select a { color: var(--text); text-decoration: none; } ul.select a:hover { c
 /* ---------- states: chip + dot, stepper ---------- */
 .s-Proposal { --sc: var(--s-Proposal); } .s-Approved { --sc: var(--s-Approved); } .s-Signed { --sc: var(--s-Signed); }
 .s-Checked { --sc: var(--s-Checked); } .s-Uploaded { --sc: var(--s-Uploaded); } .s-Tested { --sc: var(--s-Tested); } .s-Disapproved { --sc: var(--s-Disapproved); }
+.s-Tested.NOK { --sc: var(--s-Disapproved); }  /* P9: class "s-Tested NOK" of the state "Tested NOK" */
 .state { display: inline-flex; gap: 5px; align-items: center; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
          margin: 0 6px; border: 1px solid color-mix(in srgb, var(--sc) 60%, transparent); color: var(--sc);
          background: color-mix(in srgb, var(--sc) 12%, transparent); white-space: nowrap; line-height: 18px; }
@@ -645,7 +646,8 @@ function treeHtml(st, activeId) {
       const t = tasks.get(task.id); t.html += html; t.on = t.on || on; t.goal = t.goal || task.goal || '';
     };
     for (const [gid, ug] of [...groups].sort()) {
-      const low = ug.some(u => u.state === 'Disapproved') ? 'Disapproved' : STATES[Math.min(...ug.map(u => STATES.indexOf(u.state)))];
+      const low0 = ug.some(u => u.state === 'Disapproved') ? 'Disapproved' : STATES[Math.min(...ug.map(u => stateRank(u.state)))];
+      const low = low0 === 'Tested' && ug.some(u => u.state === NOK) ? NOK : low0;
       const on = gid === activeId || ug.some(u => u.id === activeId);
       let gh = `<details class="grp${gid === activeId ? ' active' : ''}" data-card="${esc(ug[0].group.card || '')}"${on ? ' open' : ''}><summary><a class="c" href="?group=${enc(gid)}">${esc(gid)}</a>` +
            `<span class="note">${ug[0].group.card ? `<b>${esc(ug[0].group.card)}</b> ` : ''}${esc(ug[0].group.name || `${ug.length} edits`)}</span><span class="state s-${esc(low)}">${esc(low)}</span></summary>` +
@@ -774,6 +776,8 @@ async function showNetwork(project, block) {
 }
 // Signed = written into the project (by hand / Upload through the Writer), Checked = Reader export matches the proposal (Check)
 const STATES = ['Proposal', 'Approved', 'Signed', 'Checked', 'Uploaded', 'Tested'];
+const NOK = 'Tested NOK';                                 // P9: beside Tested (the test on the machine failed)
+const stateRank = s => s === NOK ? STATES.indexOf('Tested') : STATES.indexOf(s);
 
 async function showEdit(uid, error) {
   const d = await api(`/api/edits/${enc(uid)}?width=${canvasWidth()}`);
@@ -790,7 +794,7 @@ async function showEdit(uid, error) {
   const btnChecked = d.next === 'Checked' && !d.checked_allowed;
   const canTia = d.tia || u.kind === 'hmi_screen';      // an HMI edit names its HMI itself
   const language = d.language || 'LAD';
-  const at = STATES.indexOf(u.state);
+  const at = stateRank(u.state);
   const checks = u.checks || [], last = checks[checks.length - 1];
   m.innerHTML =
     `<div class="edit-head">` +
@@ -814,7 +818,7 @@ async function showEdit(uid, error) {
     (u.state === 'Proposal' ? (u.kind === 'interface' ? '' : `<button id="edit_mode">Edit</button>`) : u.state === 'Disapproved' ? '' : `<button id="check-export" title="compares the latest Reader export with the proposal and records a check">Check export</button>`) +
     `<button id="del-edit" class="danger" title="removes the edit from the editor${u.group ? ' (it leaves its group)' : ''}; TIA is not touched">Delete edit${DELETABLE.includes(u.state) ? '' : ' (written to TIA)'}</button>` +
     `<span class="progress" id="progress"></span>` +
-    `</div>` + disapproveHtml(u.state, u.disapproved) +
+    `</div>` + disapproveHtml(u.state, u.disapproved) + testedNokHtml(u.state, u.tested_nok) +
     (u.state === 'Signed' ? `<details class="disapprove"><summary>Record a check by hand…</summary>` +
       `<textarea id="hand-note" rows="2" placeholder="what you checked, e.g. written as two networks NW 5 + NW 6 with the same logic"></textarea>` +
       `<button id="hand-match" title="records a matching check with your note and moves the edit to Checked — also when the automatic check says MISMATCH">✓ Match → Checked</button> <button id="hand-mismatch">✗ Mismatch</button></details>` : '') + `</div>` +
@@ -881,6 +885,7 @@ async function showEdit(uid, error) {
     catch (e) { await showEdit(uid, 'TIA is fixed: ' + e.message); }
   };
   onDisapprove(`/api/edits/${enc(u.id)}/state`, x => showEdit(uid, x));
+  onTestedNok(`/api/edits/${enc(u.id)}/state`, x => showEdit(uid, x));
   // E9: the export check cannot find the change (e.g. TIA took a new network only as two) — a person records the result
   for (const [id, match] of [['hand-match', true], ['hand-mismatch', false]]) if ($(id)) $(id).onclick = async () => {
     const note = $('hand-note').value.trim();
@@ -906,12 +911,13 @@ async function showEdit(uid, error) {
 const DELETABLE = ['Proposal', 'Approved', 'Disapproved'];      // not yet written to TIA
 // P3: Uploaded records the project version V<1>.<2>.<3>, Tested its time and the same version
 function stateHtml(u) {
-  const r = u.tested || u.uploaded;
-  return `<span class="state s-${esc(u.state)}"${r ? ` title="${u.tested ? 'tested' : 'uploaded'} ${esc(r.time.replace('T', ' '))} · ${esc(r.by)}"` : ''}>` +
+  const r = u.tested || u.tested_nok || u.uploaded;
+  return `<span class="state s-${esc(u.state)}"${r ? ` title="${u.tested ? 'tested' : u.tested_nok ? 'tested NOK' : 'uploaded'} ${esc(r.time.replace('T', ' '))} · ${esc(r.by)}${u.tested_nok ? ': ' + esc(u.tested_nok.reason) : ''}"` : ''}>` +
     `${esc(u.state)}${r ? ' ' + esc(r.version) : ''}</span>`;
 }
 const verText = u => (u.uploaded ? ` uploaded <b>${esc(u.uploaded.version)}</b> ${esc(u.uploaded.time.replace('T', ' '))} ·` : '') +
-  (u.tested ? ` tested ${esc(u.tested.time.replace('T', ' '))} ·` : '');
+  (u.tested ? ` tested ${esc(u.tested.time.replace('T', ' '))} ·` : '') +
+  (u.tested_nok ? ` tested NOK ${esc(u.tested_nok.time.replace('T', ' '))} ·` : '');
 function versionInput(v) {      // proposal: 3rd number + 1 (one change) or 2nd + 1 (a larger set of functions); anything typed
   return `<input id="up-version" list="up-versions" value="${esc(v?.patch || '')}" placeholder="V1.0.0" size="9" ` +
     `title="project version for Uploaded: 3rd number = one change, 2nd = a larger set of functions, 1st = release${v ? ' · current ' + esc(v.current) : ' · the project has no version yet'}">` +
@@ -934,6 +940,22 @@ function disapproveHtml(st, last) {
     (last ? `<div class="${st === 'Disapproved' ? 'warning' : 'hint'} disapproved"><b>${st === 'Disapproved' ? '✗ Disapproved' : 'Last disapproved'}</b> ` +
       `by ${esc(last.by)} · ${esc(last.time.replace('T', ' '))}: ${esc(last.reason)}</div>` : '');
 }
+// P9: Tested NOK — the test on the machine failed; what did not work is required (the AI reads it in get_edit)
+function testedNokHtml(st, rec) {
+  return (st === 'Uploaded' ? `<details class="disapprove"><summary>Tested NOK…</summary>` +
+      `<textarea id="nok-reason" rows="3" placeholder="what did not work in the test on the machine"></textarea>` +
+      `<button id="nok-send">Tested NOK</button></details>` : '') +
+    (rec && st === NOK ? `<div class="warning disapproved"><b>✗ Tested NOK</b> by ${esc(rec.by)} · ${esc(rec.time.replace('T', ' '))}` +
+      `${rec.version ? ' · ' + esc(rec.version) : ''}: ${esc(rec.reason)}</div>` : '');
+}
+function onTestedNok(path, reload) {
+  if ($('nok-send')) $('nok-send').onclick = async () => {
+    const reason = $('nok-reason').value.trim();
+    if (!reason) { $('nok-reason').focus(); return; }
+    try { await api(path, 'POST', {state: NOK, reason, by: 'user'}); await reload(); }
+    catch (e) { await reload(e.message); }
+  };
+}
 function onDisapprove(path, reload) {
   if ($('dis-send')) $('dis-send').onclick = async () => {
     const reason = $('dis-reason').value.trim();
@@ -950,7 +972,7 @@ async function showCleanup() {
   $('content').innerHTML = `<h1>Clean up edits</h1><p class="hint">Deletes edits from the editor only - TIA is not touched. Ids are not reused and the changelog keeps a record; state.json is copied to the backups folder first.</p>` +
     `<div class="tools"><label>Project <select id="cl-project"><option value="">(all)</option>${projects.map(p => `<option>${esc(p)}</option>`).join('')}</select></label> ` +
     `<label>Card <input id="cl-card" placeholder="#123"></label> <label>Group <input id="cl-group" placeholder="G001"></label></div>` +
-    `<div class="tools">${[...STATES, 'Disapproved'].map(s => `<label><input type="checkbox" class="cl-state" value="${s}"> ${s}</label>`).join(' ')}` +
+    `<div class="tools">${[...STATES, 'Disapproved', NOK].map(s => `<label><input type="checkbox" class="cl-state" value="${s}"> ${s}</label>`).join(' ')}` +
     ` <label><input type="checkbox" id="cl-all"> everything</label></div>` +
     `<div class="buttons"><button id="cl-preview">Preview</button><button id="cl-run" class="danger" hidden></button></div><div id="cl-out"></div>`;
   const body = dry => ({project: $('cl-project').value || undefined, card: $('cl-card').value.trim() || undefined, group: $('cl-group').value.trim() || undefined,
@@ -980,7 +1002,7 @@ async function showGroup(gid, message) {
   $('info').textContent = `${g.project} · group ${g.id}`;
   document.title = `BetterTIA Editor — group ${g.id}`;
   $('nw').innerHTML = await loadTree(g.id);
-  const at = STATES.indexOf(g.state), wr = g.members.some(m => !DELETABLE.includes(m.state));
+  const at = stateRank(g.state), wr = g.members.some(m => !DELETABLE.includes(m.state));
   $('content').innerHTML = `<div class="edit-head">` +
     `<h1><span class="c">${esc(g.id)}</span> ${esc(g.name || 'group of edits')}</h1>` +
     `<div class="header">${g.card ? `<b title="Deck card">${esc(g.card)}</b> ${esc(g.card_title)} · ` : ''}<span class="state s-${esc(g.state)}">${esc(g.state)}</span> ${g.members.length} edits · ${g.blocks.map(esc).join(', ')} · the group state is the lowest state of its members</div>` +
@@ -997,7 +1019,7 @@ async function showGroup(gid, message) {
     `<button id="g-ungroup" title="the edits stay, each with its own state">Ungroup</button>` +
     `<button id="g-delete" class="danger" title="deletes the group and all its edits from the editor; TIA is not touched">Delete group and edits${wr ? ' (written to TIA)' : ''}</button>` +
     `<span class="progress" id="progress"></span></div>` +
-    disapproveHtml(g.state, null) + `</div>` +
+    disapproveHtml(g.state, null) + testedNokHtml(g.state, null) + `</div>` +
     (message ? `<div class="warning"><b>⚠ ${esc(message)}</b></div>` : '') +
     `<details class="panel" open><summary>Members <span class="sum">in the order they are made</span></summary><div class="body members">` +
     g.members.map(m => `<div><span class="n">${m.order}.</span><a class="c" href="?edit=${enc(m.id)}">${esc(m.id)}</a>` + stateHtml(m) +
@@ -1011,6 +1033,7 @@ async function showGroup(gid, message) {
     catch (e) { await showGroup(gid, e.message); }
   };
   onDisapprove(`/api/groups/${enc(gid)}/state`, x => showGroup(gid, x));
+  onTestedNok(`/api/groups/${enc(gid)}/state`, x => showGroup(gid, x));
   // E6: after a failed group Upload, members written another way are marked one by one
   for (const b of document.querySelectorAll('button[data-signed]')) b.onclick = async () => {
     try { await api(`/api/edits/${enc(b.dataset.signed)}/state`, 'POST', {state: 'Signed', by: 'user (written by hand)'}); await showGroup(gid); }
@@ -1088,7 +1111,7 @@ async function showChangelog(project) {
   $('content').innerHTML = projectTabs(project, 'changelog') +
     `<h1>Changelog <span class="c">${esc(project)}</span></h1>` +
     `<p class="comment">What changed in the project and when: proposals, approvals, writes to TIA, export checks and snapshots.</p>` +
-    `<div class="tools"><label>State <select id="log-state"><option value="">all</option>${[...STATES, 'Disapproved'].map(x => `<option ${x === f.state ? 'selected' : ''}>${x}</option>`).join('')}</select></label>` +
+    `<div class="tools"><label>State <select id="log-state"><option value="">all</option>${[...STATES, 'Disapproved', NOK].map(x => `<option ${x === f.state ? 'selected' : ''}>${x}</option>`).join('')}</select></label>` +
     `<label>Block <select id="log-block"><option value="">all</option>${blocks.map(b => `<option ${b === f.block ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></label>` +
     `<span class="sep"></span><button id="log-copy" title="the same list as a Markdown table per day">Copy as Markdown</button><span class="hint" id="log-copied"></span></div>` +
     (r.items.length ? [...days].reverse().map(([d, xs]) => `<details class="panel" open><summary>${esc(d)} <span class="sum">${xs.length} event${xs.length === 1 ? '' : 's'}</span></summary>` +

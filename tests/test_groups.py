@@ -236,6 +236,35 @@ class TestGroups(unittest.TestCase):
         self.assertEqual(server.retention(self.data, 0)['count'], 0)
         self.assertNotIn(self.edit(nw=5, title_after='c'), (a, b))                # the tombstone keeps the id taken
 
+    def test_tested_nok(self):
+        """P9: Tested NOK from Uploaded with what did not work, time and version like Tested, readable through MCP; the
+        retention of Tested keeps it; a group of NOK members shows Tested NOK."""
+        a, b = self.edit(nw=7, title_after='a'), self.edit(nw=6, title_after='b')
+        self.req('POST', '/api/groups', {'edit_ids': [a, b]})
+        for st, extra in (('Approved', {}), ('Signed', {}), ('Checked', {'reason': 'compared in TIA'}),
+                          ('Uploaded', {'version': 'V1.0.1'})):
+            self.assertEqual(self.req('POST', '/api/groups/G001/state', dict(extra, state=st))[0], 200, st)
+        s, r = self.req('POST', '/api/edits/%s/state' % a, {'state': 'Tested NOK'})
+        self.assertEqual(s, 400, r)                                                   # the reason is required
+        e = mcp_server.Editor(self.url)
+        r = json.loads(mcp_server.call_tool(e, 'set_state', {'id': a, 'state': 'Tested NOK', 'reason': 'the lamp stays off',
+                                                             'by': 'AI'})['content'][0]['text'])
+        self.assertEqual((r['state'], r['version']), ('Tested NOK', 'V1.0.1'))
+        u = json.loads(mcp_server.call_tool(e, 'get_edit', {'id': a})['content'][0]['text'])['edit']
+        self.assertEqual((u['tested_nok']['reason'], u['tested_nok']['version'], u['history'][-1]['reason']),
+                         ('the lamp stays off', 'V1.0.1', 'the lamp stays off'))
+        x = json.loads(mcp_server.call_tool(e, 'list_edits', {'project': PROJECT, 'state': 'Tested NOK'})['content'][0]['text'])
+        self.assertEqual([(y['id'], y['tested_nok']['reason']) for y in x['edits']], [(a, 'the lamp stays off')])
+        self.assertEqual(self.req('POST', '/api/edits/%s/state' % a, {'state': 'Tested'})[0], 409)    # back to Uploaded first
+        self.req('POST', '/api/edits/%s/state' % b, {'state': 'Tested'})
+        g = self.req('GET', '/api/groups/G001')[1]
+        self.assertEqual((g['state'], g['next'], g['previous']), ('Tested NOK', None, 'Uploaded'))
+        self.assertEqual([x['id'] for x in server.retention(self.data, 0)['edits']], [b])          # Tested only
+        self.assertEqual(self.req('GET', '/api/edits/' + a)[1]['edit']['state'], 'Tested NOK')
+        s, u = self.req('POST', '/api/edits/%s/state' % a, {'state': 'Uploaded'})
+        self.assertEqual((s, 'tested_nok' in u, u['uploaded']['version']), (200, False, 'V1.0.1'))
+        self.assertEqual(self.req('POST', '/api/edits/%s/state' % a, {'state': 'Tested NOK'})[0], 400)
+
     def test_group_card(self):
         a, b, c, d = (self.edit(nw=n, title_after='t%d' % n) for n in (7, 6, 5, 4))
         s, g = self.req('POST', '/api/groups', {'edit_ids': [a, b], 'name': 'jam', 'card': '#7', 'card_title': 'Jam'})

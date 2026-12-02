@@ -98,7 +98,7 @@ def _summary(u):
             'title': u.get('title'), 'language': u.get('language'), 'f': u.get('f'), 'state': u['state'],
             'author': u.get('author'), 'time': u.get('time'), 'note': u.get('note'),
             'disapproved': u.get('disapproved'), 'last_check': k[-1] if k else None,
-            'uploaded': u.get('uploaded'), 'tested': u.get('tested')}
+            'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
 
 
 def list_edits(e, a):
@@ -196,8 +196,8 @@ def set_state(e, a, client=None):
     body.setdefault('by', (client or {}).get('name') or 'AI')
     r = e.req('POST', '/api/%s/%s/state' % (('edits', q(a['id'])) if a.get('id') else ('groups', q(a['group']))), body)
     out = {'id': a.get('id') or a['group'], 'state': r.get('state')}
-    if a['state'] in ('Uploaded', 'Tested'):                  # the version recorded (a group: its members')
-        k = a['state'].lower()
+    if a['state'] in ('Uploaded', 'Tested', 'Tested NOK'):    # the version recorded (a group: its members')
+        k = a['state'].lower().replace(' ', '_')
         out['version'] = ', '.join(sorted({x[k]['version'] for x in ([r] if a.get('id') else r.get('members') or []) if x.get(k)}))
     return out
 
@@ -387,7 +387,9 @@ TOOLS = [
                   'instead of id every member against the newest export of its block (much faster than one call per edit).',
      _schema({'id': S, 'group': S, 'export_ts': TS}), run_check),
     ('set_state', 'Move an edit (id) or a whole group (group) one step along Proposal → Approved → Signed → Checked → Uploaded → '
-                  'Tested, one step back, or to Disapproved (needs a reason). Never to Approved: a person approves in the editor. '
+                  'Tested, one step back, or to Disapproved (needs a reason). From Uploaded also to "Tested NOK" (P9: the test '
+                  'on the machine failed) with reason = what did not work, only on the person\'s report; it records the time and '
+                  'the version like Tested, and get_edit / list_edits show it as tested_nok.reason. Never to Approved: a person approves in the editor. '
                   'Signed only with a reason, after the approved change was written into TIA another way than the editor\'s '
                   'Upload (which sets Signed by itself). The editor keeps its transition rules (Checked '
                   'only after a matching run_check, which also sets Checked by itself, or with a reason = a check a person '
@@ -398,7 +400,8 @@ TOOLS = [
                   '(get_edit / get_group -> versions: current / patch / minor) first; without version Uploaded is refused. Tested records the time and carries the version of the Uploaded. A group moves with one version.',
      _schema({'id': S, 'group': S, 'state': {'type': 'string', 'enum': ALL_STATES}, 'by': {'type': 'string',
               'description': 'who decided (default: the client name)'}, 'reason': {'type': 'string',
-              'description': 'required for Disapproved; for Checked: what the person checked by hand'}, 'version': {'type': 'string',
+              'description': 'required for Disapproved and Tested NOK (what did not work); for Checked: what the person '
+                             'checked by hand'}, 'version': {'type': 'string',
               'description': 'project version for Uploaded, e.g. V1.4.2 (1.4.2 is accepted)'}}, ['state']), set_state),
     ('get_procedure', 'Step-by-step instructions for making the edit by hand in TIA Portal (markdown).',
      _schema({'id': S}, ['id']), get_procedure),

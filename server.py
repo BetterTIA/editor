@@ -2866,16 +2866,17 @@ def _group_members(data, gid):
 def _group_view(project, gid, members):
     low = min(state.rank(u['state']) for u in members)
     no = any(u['state'] == state.DISAPPROVED for u in members)
+    nok = not no and state.STATES[low] == 'Tested' and any(u['state'] == state.TESTED_NOK for u in members)
     g = {'id': gid, 'project': project, 'name': members[0]['group'].get('name') or '', 'task': members[0]['group'].get('task'),
          'card': members[0]['group'].get('card') or '', 'card_title': members[0]['group'].get('card_title') or '',
-         'state': state.DISAPPROVED if no else state.STATES[low],
+         'state': state.DISAPPROVED if no else state.TESTED_NOK if nok else state.STATES[low],
          'f': any(u.get('f') for u in members), 'blocks': sorted({u['block'] for u in members}),
          'members': [{'id': u['id'], 'order': u['group']['order'], 'kind': u.get('kind', 'network'), 'block': u['block'],
                       'where': procedure.header(u), 'state': u['state'], 'f': bool(u.get('f')), 'note': u.get('note') or '',
-                      'uploaded': u.get('uploaded'), 'tested': u.get('tested')}
+                      'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
                      for u in members]}
-    g['next'] = state.STATES[low + 1] if low + 1 < len(state.STATES) and not no else None
-    g['previous'] = 'Proposal' if no else state.STATES[low - 1] if low > 0 else None
+    g['next'] = state.STATES[low + 1] if low + 1 < len(state.STATES) and not no and not nok else None
+    g['previous'] = 'Proposal' if no else 'Uploaded' if nok else state.STATES[low - 1] if low > 0 else None
     if g['f']:
         g['f_note'] = 'one F-signature change — write all members, then compile the safety program'
     return g

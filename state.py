@@ -16,9 +16,13 @@ STATES = ['Proposal', 'Approved', 'Signed', 'Checked', 'Uploaded', 'Tested']
 # side state off the chain: a person rejects a Proposal / Approved edit with a reason (for the AI to read);
 # a new proposal (update) or "← Proposal" reopens it
 DISAPPROVED = 'Disapproved'
-ALL_STATES = STATES + [DISAPPROVED]
-# what an edit changes: one network's model (and title/comment), block interface members, a new network, an HMI screen
-KINDS = ['network', 'interface', 'new_network', 'hmi_screen']
+# P9: side state beside Tested — uploaded and tested on the machine, the test failed; reached from Uploaded with a reason
+# ("what did not work"), back only to Uploaded
+TESTED_NOK = 'Tested NOK'
+ALL_STATES = STATES + [DISAPPROVED, TESTED_NOK]
+# what an edit changes: one network's model (and title/comment), block interface members, a new network, an HMI screen,
+# the deletion of a network or of interface members (D26 / P12), the titles / comments of many networks of a block (P13)
+KINDS = ['network', 'interface', 'new_network', 'hmi_screen', 'delete_network', 'delete_member', 'texts']
 LOCK = threading.RLock()
 
 
@@ -178,14 +182,16 @@ def checked_allowed(u):
 
 
 def rank(s):
-    """Position in the chain; Disapproved counts as Proposal."""
-    return 0 if s == DISAPPROVED else STATES.index(s)
+    """Position in the chain; Disapproved counts as Proposal, Tested NOK as Tested."""
+    return 0 if s == DISAPPROVED else STATES.index('Tested') if s == TESTED_NOK else STATES.index(s)
 
 
 def transitions(u):
     """-> (next state | None, previous state | None)"""
     if u['state'] == DISAPPROVED:
         return None, 'Proposal'
+    if u['state'] == TESTED_NOK:
+        return None, 'Uploaded'
     i = STATES.index(u['state'])
     return (STATES[i + 1] if i + 1 < len(STATES) else None, STATES[i - 1] if i > 0 else None)
 
@@ -218,14 +224,24 @@ def version_for(s, target, given):
     current version; None = none known."""
     if given not in (None, ''):
         return norm_version(given)
-    return s.get('version') if target == 'Tested' else None
+    return s.get('version') if target in ('Tested', TESTED_NOK) else None
+
+
+def _record(s):
+    return s.lower().replace(' ', '_')
 
 
 def change_state(u, new_value, by, reason=None, version=None):
     if new_value not in ALL_STATES:
         raise StateError('unknown state %r' % (new_value,), 400)
     reason = reason.strip()[:4000] if isinstance(reason, str) else ''
-    if DISAPPROVED in (u['state'], new_value):
+    if TESTED_NOK in (u['state'], new_value):
+        if not (new_value == TESTED_NOK and u['state'] == 'Uploaded' or u['state'] == TESTED_NOK and new_value == 'Uploaded'):
+            raise StateError('transition %s → %s is not allowed (Tested NOK only from Uploaded, and back only to Uploaded)'
+                             % (u['state'], new_value))
+        if new_value == TESTED_NOK and not reason:
+            raise StateError('Tested NOK needs a reason: what did not work in the test on the machine', 400)
+    elif DISAPPROVED in (u['state'], new_value):
         if not (new_value == DISAPPROVED and u['state'] in ('Proposal', 'Approved')
                 or u['state'] == DISAPPROVED and new_value == 'Proposal'):
             raise StateError('transition %s → %s is not allowed (Disapproved only from Proposal or Approved, '
@@ -247,19 +263,20 @@ def change_state(u, new_value, by, reason=None, version=None):
         h['reason'] = 'checked by hand: ' + reason
         u.setdefault('checks', []).append({'time': h['time'], 'match': True, 'export_ts': '', 'by': h['by'],
                                            'note': 'by hand: ' + reason})
-    if new_value == DISAPPROVED:
+    if new_value in (DISAPPROVED, TESTED_NOK):
         h['reason'] = reason
+    if new_value == DISAPPROVED:
         u['disapproved'] = dict(h)                    # the latest rejection stays readable after a reopen
     forward = u['state'] != DISAPPROVED and rank(new_value) > rank(u['state'])
-    if forward and new_value in ('Uploaded', 'Tested'):
-        h['version'] = (new_value == 'Tested' and (u.get('uploaded') or {}).get('version')) or version
+    if forward and new_value in ('Uploaded', 'Tested', TESTED_NOK):
+        h['version'] = (new_value != 'Uploaded' and (u.get('uploaded') or {}).get('version')) or version
         if not h['version']:
             raise StateError('%s needs the project version V<1>.<2>.<3> (3rd number = one change, 2nd = a '
                              'larger set of functions, 1st = release), confirmed by a person — pass it (proposals: '
                              '"versions" of GET /api/edits/<id>), e.g. '
                              '{"state": "%s", "version": "V1.0.1"}' % (new_value, new_value), 400)
-        u[new_value.lower()] = dict(h)                # u['uploaded'] / u['tested']: {version, time, by}
-    elif u['state'] in ('Uploaded', 'Tested'):        # a step back: the record of the state left no longer holds
-        u.pop(u['state'].lower(), None)
+        u[_record(new_value)] = dict(h)               # u['uploaded'] / u['tested'] / u['tested_nok']: {version, time, by}
+    elif u['state'] in ('Uploaded', 'Tested', TESTED_NOK):    # a step back: the record of the state left no longer holds
+        u.pop(_record(u['state']), None)
     u['state'] = new_value
     u.setdefault('history', []).append(h)

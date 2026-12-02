@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Proposals and states (round 17)
+- New state **Tested NOK** beside Tested (P9): from Uploaded with what did not work (required), time and the version of
+  the Uploaded like Tested; `tested_nok` in the edit, MCP `set_state` / `get_edit` / `list_edits`; the Tested retention
+  keeps it; UI button "Tested NOK…" on an Uploaded edit or group.
+
 ### Export check and the SimaticML generator (round 16)
 - The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does
   not write, is a MISMATCH instead of a false Checked (D24); the Upload refuses such an edit before any write (409,
