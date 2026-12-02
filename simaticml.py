@@ -955,6 +955,9 @@ def edit_block(text, edits, find_network, call_params=None):
         if n['language'] != language or graph(n['flgnet']) != graph(before):
             raise XmlError('NW %d "%s" in the project is not the network the proposal deletes (it changed since the proposal) '
                            '— propose the deletion again from a fresh snapshot' % (n['nw'], n['title']))
+        if len(cus) == 1:                                     # answer 8: a block without networks — refused before any write
+            raise XmlError('NW %d "%s" is the only network left in the block — a block is not left without networks'
+                           % (n['nw'], n['title']))
         cus.pop(n['nw'] - 1)
         notes.append('%s: NW %d "%s" deleted' % (u['id'], n['nw'], n['title']))
     if found:

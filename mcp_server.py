@@ -98,7 +98,8 @@ def _summary(u):
             'title': u.get('title'), 'language': u.get('language'), 'f': u.get('f'), 'state': u['state'],
             'author': u.get('author'), 'time': u.get('time'), 'note': u.get('note'),
             'disapproved': u.get('disapproved'), 'last_check': k[-1] if k else None,
-            'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok')}
+            'uploaded': u.get('uploaded'), 'tested': u.get('tested'), 'tested_nok': u.get('tested_nok'),
+            **{k: u[k] for k in ('reverted', 'revert_of', 'reverts', 'adopt_of', 'adopts') if u.get(k)}}     # P8
 
 
 def list_edits(e, a):
@@ -136,6 +137,21 @@ def propose_edit(e, a, client=None):
     d = e.get('/api/edits/' + q(u['id']))
     return {'id': u['id'], 'state': u['state'], 'errors': d.get('errors'), 'warnings': d.get('warnings'),
             'url': '%s/?edit=%s' % (e.url, q(u['id']))}
+
+
+def propose_revert(e, a, client=None):
+    """P8 a: a new Proposal writing back the edit's "before" (a group member: the whole group, in reverse order)."""
+    body = {k: a[k] for k in ('note', 'round') if a.get(k)}
+    r = e.req('POST', '/api/edits/%s/revert' % q(a['id']), dict(body, by=a.get('by') or (client or {}).get('name') or 'AI'))
+    return {'edits': [{'id': u['id'], 'state': u['state'], 'kind': u.get('kind'), 'revert_of': u.get('revert_of'),
+                       'group': (u.get('group') or {}).get('id'), 'url': '%s/?edit=%s' % (e.url, q(u['id']))} for u in r['edits']]}
+
+
+def propose_adopt(e, a, client=None):
+    """P8 b: a new Proposal taking the network as it is in TIA now (a change made by hand) into the editor."""
+    body = {k: a[k] for k in ('note', 'round', 'export_ts') if a.get(k)}
+    u = e.req('POST', '/api/edits/%s/adopt' % q(a['id']), dict(body, by=a.get('by') or (client or {}).get('name') or 'AI'))
+    return {'id': u['id'], 'state': u['state'], 'adopt_of': u['adopt_of'], 'url': '%s/?edit=%s' % (e.url, q(u['id']))}
 
 
 def update_edit(e, a):
@@ -362,7 +378,18 @@ TOOLS = [
               'title_after': TITLE_AFTER, 'comment_after': COMMENT_AFTER,
               'by': {'type': 'string', 'description': 'author shown in the history (default: the client name)'}},
              ['project', 'round', 'block']), propose_edit),
-    ('update_edit', 'Change a Proposal: the "after" model of a network edit, the members/section of an interface edit, '
+    ('propose_revert', 'Propose the revert of an edit in Uploaded, Tested or Tested NOK (a group member: the whole group, '
+                       'as a new group in reverse order): new Proposal(s) whose "after" is the edit\'s "before". It goes the '
+                       'normal way — a person may change and must approve it, then Upload, Check, Uploaded; when the revert '
+                       'is Uploaded the original edit becomes Reverted (with the version). Only on a person\'s instruction.',
+     _schema({'id': S, 'note': S, 'round': S, 'by': S}, ['id']), propose_revert),
+    ('propose_adopt', 'Adopt a change made by hand in TIA: when the edit\'s network (written: Signed … Tested NOK) in the '
+                      'newest export (or export_ts) differs from its "after", a new network Proposal with before = the '
+                      'edit\'s "after" and after = the network in TIA. A person may change and must approve it; unchanged, '
+                      'nothing is written — run_check with a fresh export (taken after the approval) moves it Approved → '
+                      'Signed ("already in TIA (adopted)") → Checked; changed, it is uploaded as usual.',
+     _schema({'id': S, 'export_ts': TS, 'note': S, 'round': S, 'by': S}, ['id']), propose_adopt),
+    ('update_edit', 'Change a Proposal:the "after" model of a network edit, the members/section of an interface edit, '
                     'the texts of a texts edit, and the note. A Disapproved edit goes back to Proposal with the change.',
      _schema({'id': S, 'after': MODEL, 'note': S, 'section': SECTION, 'members': MEMBERS, 'texts': TEXTS,
               'title': {'type': 'string', 'description': 'new_network: title'},
@@ -476,7 +503,7 @@ def call_tool(e, name, a, client=None):
         missing = [k for k in t[2]['required'] if a.get(k) in (None, '')]
         if missing:
             raise ToolError('missing argument(s): %s' % ', '.join(missing))
-        v = t[3](e, a, client) if t[3] in (propose_edit, propose_screen, set_state) else t[3](e, a)
+        v = t[3](e, a, client) if t[3] in (propose_edit, propose_screen, set_state, propose_revert, propose_adopt) else t[3](e, a)
     except ToolError as err:
         return {'content': [{'type': 'text', 'text': str(err)}], 'isError': True}
     if isinstance(v, list):

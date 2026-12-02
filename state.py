@@ -19,7 +19,10 @@ DISAPPROVED = 'Disapproved'
 # P9: side state beside Tested — uploaded and tested on the machine, the test failed; reached from Uploaded with a reason
 # ("what did not work"), back only to Uploaded
 TESTED_NOK = 'Tested NOK'
-ALL_STATES = STATES + [DISAPPROVED, TESTED_NOK]
+# P8: end state of an Uploaded / Tested / Tested NOK edit whose revert edit reached Uploaded; only the editor sets it
+# (mark_reverted), carrying the version, time and id of the revert
+REVERTED = 'Reverted'
+ALL_STATES = STATES + [DISAPPROVED, TESTED_NOK, REVERTED]
 # what an edit changes: one network's model (and title/comment), block interface members, a new network, an HMI screen,
 # the deletion of a network or of interface members (D26 / P12), the titles / comments of many networks of a block (P13)
 KINDS = ['network', 'interface', 'new_network', 'hmi_screen', 'delete_network', 'delete_member', 'texts']
@@ -182,12 +185,14 @@ def checked_allowed(u):
 
 
 def rank(s):
-    """Position in the chain; Disapproved counts as Proposal, Tested NOK as Tested."""
-    return 0 if s == DISAPPROVED else STATES.index('Tested') if s == TESTED_NOK else STATES.index(s)
+    """Position in the chain; Disapproved counts as Proposal, Tested NOK and Reverted as Tested."""
+    return 0 if s == DISAPPROVED else STATES.index('Tested') if s in (TESTED_NOK, REVERTED) else STATES.index(s)
 
 
 def transitions(u):
     """-> (next state | None, previous state | None)"""
+    if u['state'] == REVERTED:
+        return None, None
     if u['state'] == DISAPPROVED:
         return None, 'Proposal'
     if u['state'] == TESTED_NOK:
@@ -235,6 +240,9 @@ def change_state(u, new_value, by, reason=None, version=None):
     if new_value not in ALL_STATES:
         raise StateError('unknown state %r' % (new_value,), 400)
     reason = reason.strip()[:4000] if isinstance(reason, str) else ''
+    if REVERTED in (u['state'], new_value):
+        raise StateError('transition %s → %s is not allowed (Reverted is set by the editor when the revert edit of this one '
+                         'is Uploaded, and it is final)' % (u['state'], new_value))
     if TESTED_NOK in (u['state'], new_value):
         if not (new_value == TESTED_NOK and u['state'] == 'Uploaded' or u['state'] == TESTED_NOK and new_value == 'Uploaded'):
             raise StateError('transition %s → %s is not allowed (Tested NOK only from Uploaded, and back only to Uploaded)'
@@ -280,3 +288,27 @@ def change_state(u, new_value, by, reason=None, version=None):
         u.pop(_record(u['state']), None)
     u['state'] = new_value
     u.setdefault('history', []).append(h)
+
+
+def mark_reverted(u, rev, by):
+    """P8: the revert edit rev went Uploaded -> u (Uploaded / Tested / Tested NOK) becomes Reverted with rev's version, time
+    and id; the state it left is kept for a step back of rev (unmark_reverted). Other states: nothing (-> False)."""
+    if u['state'] not in ('Uploaded', 'Tested', TESTED_NOK):
+        return False
+    h = {'state': REVERTED, 'time': now(), 'by': by or 'editor', 'version': rev['uploaded']['version'],
+         'edit': rev['id'], 'reason': 'reverted by %s (uploaded %s)' % (rev['id'], rev['uploaded']['version'])}
+    u['reverted'] = dict(h, **{'from': u['state']})
+    u['state'] = REVERTED
+    u.setdefault('history', []).append(h)
+    return True
+
+
+def unmark_reverted(u, rev, by):
+    """rev stepped back from Uploaded: u returns to the state it had before it was marked Reverted by rev."""
+    if u['state'] != REVERTED or (u.get('reverted') or {}).get('edit') != rev['id']:
+        return False
+    back = u.pop('reverted')['from']
+    u['state'] = back
+    u.setdefault('history', []).append({'state': back, 'time': now(), 'by': by or 'editor', 'edit': rev['id'],
+                                        'reason': 'no longer reverted: %s went back from Uploaded' % rev['id']})
+    return True

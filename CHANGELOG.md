@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Revert, adopt from TIA, deletion checks (round 18)
+- P8 a **Revert**: an edit in Uploaded / Tested / Tested NOK gets *Revert…* (REST `POST /api/edits/<id>/revert`,
+  `/api/groups/<id>/revert`, MCP `propose_revert`): a new linked Proposal writing back its "before" (a group: a new
+  group in reverse order), the normal way through approval and Upload; when it is Uploaded the original becomes the new
+  final state **Reverted** with the version, time and link. The retention keeps it.
+- P8 b **Adopt from TIA**: a written network edit whose network in a fresh export differs from its "after" gets *Adopt
+  from TIA* (`POST /api/edits/<id>/adopt`, MCP `propose_adopt`): a new linked Proposal, before = its "after", after =
+  TIA. Approved unchanged, nothing is written — a check on an export taken after the approval moves it Approved → Signed
+  ("already in TIA (adopted)") → Checked; changed, it is uploaded as usual over the adopted TIA network.
+- Answer 7: the Upload of a `delete_member` reads the Reader's cross-references (instance DBs, callers, HMI) first and
+  refuses before any write while anything outside the block uses a deleted member, a deleted parameter of a called FB,
+  a multi-instance FB or an FC; a missing / failing / incomplete Reader refuses too.
+- Answer 8: deleting the only network of a block is refused at the proposal and in the Upload pre-check.
+- Answer 1 (A): a compile that covered the safety program (Writer W9 `failsafe`, or an error text starting
+  "F-PROGRAM …") is put at the top of the Upload message, into the write record and the history, red in the UI;
+  "F-signature unchanged" / "F-program presumably not compiled" go there as one quiet line. Never a refusal.
+
 ### Proposals and states (round 17)
 - New state **Tested NOK** beside Tested (P9): from Uploaded with what did not work (required), time and the version of
   the Uploaded like Tested; `tested_nok` in the edit, MCP `set_state` / `get_edit` / `list_edits`; the Tested retention
@@ -17,7 +34,7 @@
   up to 200 characters (goal 1000), a longer value is refused with 400.
 - M2: user-facing messages and tests say "the operator" instead of a person's name.
 - A `delete_member` outside Temp / Constant warns on the edit page and in the Upload answer that callers and users of the instance
-  DB (`"DB_X".member`) are not checked; a title written twice into one block is refused before any write; the documents
+  DB (`"DB_X".member`) are not checked (round 18: checked through the Reader, see above); a title written twice into one block is refused before any write; the documents
   way's self-check after serializing the proposal compares the rung order too (D24) — review of round 17.
 
 ### Export check and the SimaticML generator (round 16)

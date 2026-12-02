@@ -206,6 +206,21 @@ def xml_writer(a, nm, arg):
     return None
 
 
+def failsafe(a):
+    """W9: the `failsafe` field of a CompileBlock / CompileSoftware answer (--failsafe changed | unchanged | maybe)."""
+    if not a.failsafe:
+        return {}
+    sig = {'changed': ('0x1A2B3C4D', '0xCAFE0001'), 'unchanged': ('0x1A2B3C4D', '0x1A2B3C4D'), 'maybe': (None, None)}[a.failsafe]
+    msg = {'changed': 'F-PROGRAM COMPILED - F-signature changed: 0x1A2B3C4D -> 0xCAFE0001.',
+           'unchanged': 'F-signature unchanged (0x1A2B3C4D).',
+           'maybe': 'F-PROGRAM MAY HAVE BEEN COMPILED - fail-safe blocks use DB_X. Check the collective F-signature in TIA '
+                    'Portal (Safety Administration).'}[a.failsafe]
+    f = {'compiled': {'changed': True, 'unchanged': False, 'maybe': 'maybe'}[a.failsafe],
+         'usedBy': ['DBs/DB_X (used by fail-safe F_Main)'] if a.failsafe == 'maybe' else [], 'message': msg}
+    f.update({k: v for k, v in zip(('signatureBefore', 'signatureAfter'), sig) if v})     # unreadable: absent (W9 final)
+    return {'failsafe': f}
+
+
 def portals(a):
     if a.no_portal:
         return []
@@ -306,11 +321,13 @@ def writer(a, nm, arg):
             fixed = os.path.exists(os.path.join(a.state, 'software.txt')) or group and a.group_fixes
             if a.fail_compile and edited(a, block) or a.fail_compile_always and imported(a, block) and not fixed \
                     or block == a.broken:
-                raise ValueError("Compiling '%s' failed with 1 error(s). %s: Invalid operand (fake)" % (arg['path'], block))
+                f = failsafe(a).get('failsafe') or {}      # W9: an error carries the notice only as the start of its text
+                raise ValueError("%sCompiling '%s' failed with 1 error(s). %s: Invalid operand (fake)" % (
+                    f['message'] + ' ' if f else '', arg['path'], block))
         open(os.path.join(a.state, 'compiled.txt'), 'a').write(arg['path'] + '\n')
-        return json.dumps({'state': 'Success', 'errorCount': 0, 'warningCount': 0, 'messages': [
+        return json.dumps(dict({'state': 'Success', 'errorCount': 0, 'warningCount': 0, 'messages': [
             {'path': '%s (FC)' % arg['path'].split('/')[-1], 'state': 'Success', 'description': 'Block was successfully compiled.'}],
-            'meta': {'stillInconsistent': 0, 'otherInconsistent': 0}})
+            'meta': {'stillInconsistent': 0, 'otherInconsistent': 0}}, **failsafe(a)))
     if nm == 'CompileSoftware':                       # --fail-compile-always: a compile of the whole software repairs it
         if a.fail_compile_software:
             raise ValueError("Compiling '%s' failed with 1 error(s). FB_Other: Invalid operand (fake)" % arg['softwarePath'])
@@ -582,6 +599,12 @@ def reader(a, nm, arg):
         if a.no_portal:
             return json.dumps({'connected': False, 'message': 'TIA Portal is not running'})
         return json.dumps({'connected': True, 'projectName': a.project, 'projectPath': PROJECT_PATH})
+    if nm == 'cross_references_for':                     # round 18: <state>\xref.json {object: answer | "error text"}
+        p = os.path.join(a.state, 'xref.json')
+        x = (json.load(open(p, encoding='utf-8')) if os.path.exists(p) else {}).get(arg['objectPath'])
+        if isinstance(x, str):
+            raise ValueError(x)
+        return wrap(json.dumps(x or {'objectPath': arg['objectPath'], 'elements': [], 'calledVia': [], 'summary': []}))
     if nm != 'export_to_folder':
         raise ValueError('unknown tool %s for the fake Reader' % nm)
     if not arg.get('pathPrefixes'):
@@ -627,6 +650,8 @@ def main():
     ap.add_argument('--dependent', action='store_true',
                     help='Writer: after an import every other block is inconsistent until a CompileBlock (P2)')
     ap.add_argument('--broken', help='Writer: this block is inconsistent (no export) and does not compile (P15)')
+    ap.add_argument('--failsafe', choices=['changed', 'unchanged', 'maybe'],
+                    help='Writer: CompileBlock answers the W9 failsafe field (the compile covered the safety program)')
     a = ap.parse_args()
     os.makedirs(a.state, exist_ok=True)
     fn = writer if a.role == 'writer' else reader

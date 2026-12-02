@@ -163,6 +163,8 @@ States: `Proposal → Approved → Signed → Checked → Uploaded → Tested`.
   /api/edits/<id>`, `get_edit`, `list_edits`; MCP `set_state` may set it on the person's report. The retention of
   Tested (`--tested-retention-days`) does not delete it. A group whose lowest state is Tested with a Tested NOK member
   is Tested NOK.
+- **Reverted** (P8, round 18) is set only by the editor when the revert of the edit is Uploaded (see *Revert* below);
+  it ranks as Tested and is final.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -233,8 +235,50 @@ the highest number first.
 export, or an SCL body) — except networks that a pending edit of the same block deletes, or changes into an "after"
 without the member; then propose them in one group. The edit page shows the deleted rows struck through. *Check export*:
 none of the names is in the export interface. Written only through SimaticML, after every other edit of the block
-(UPLOAD_ORDER); the Upload refuses before any write when a network of the edited export still uses a deleted member. Only
-the block itself is checked: an access from another block to the instance DB (`"DB_X".Member`) is not found.
+(UPLOAD_ORDER); the Upload refuses before any write when a network of the edited export still uses a deleted member.
+Outside the block (answer 7, round 18): before the Writer is started, the Upload reads the Reader's `cross_references_for`
+of the FB (its instance DBs and their callers, `calledVia`) and of each instance DB, and refuses (409, NOTHING WAS
+WRITTEN) when a block, HMI tag or screen other than the FB itself uses a deleted member (`"DB_X".Member`, also nested
+members), when a deleted **Input / Output / InOut** belongs to an FB that is called (every call of it changes), when the
+FB is a multi-instance in the newest export (the cross-references miss those) or the block is an FC (the Reader lists no
+FC callers). Temp / Constant members and OBs are not checked. When the Reader is not configured, fails, or answers
+incomplete / truncated / unreadable, the Upload refuses too (the safe side) and says what to check by hand. A clean
+answer is named in the Upload message ("cross-references checked (Reader): no use of … outside …").
+
+**The only network of a block** (answer 8) is not deleted: `delete_network` of it is refused at the proposal (400) and,
+for a block that changed meanwhile, by the SimaticML pre-check before any write.
+
+**Revert** (P8 a, round 18): `POST /api/edits/<id>/revert {by?, round?, note?}` (UI *Revert…*, MCP `propose_revert`) on
+an edit in Uploaded, Tested or Tested NOK makes a **new Proposal** that writes back its "before": a network edit → a
+network edit (before = the original's "after" with the export of its latest matching check, after = the original's
+"before"; a changed title / comment swapped back), a new network → its deletion, a deleted titled network → a new
+network at its place (an untitled one: 400), added members → their deletion and back, texts swapped. An HMI screen edit
+has no revert (400). A group member reverts **the whole group**: a new group *revert of G00x …* in reverse order (`POST
+/api/groups/<id>/revert` too). Refused (409) while another revert of it is not written yet (below Signed). The revert is
+a normal edit — editable, approved by a person, Upload → Signed → Check → Checked → Uploaded. Links both ways:
+`revert_of` on the new edit, `reverts: [...]` and a history entry on the original. When the revert is **Uploaded**
+(with its version) the original becomes **Reverted** — `reverted: {version, time, by, edit, from}` and a history
+entry; when the revert steps back below Uploaded the original returns to the state it had. Reverted is final: no state
+change by hand or MCP. The retention of Tested does not delete it; a group whose members are all Reverted is Reverted.
+An empty title / comment the revert would need is not written by the Upload (its note says so: clear it by hand).
+
+**Adopt from TIA** (P8 b): `POST /api/edits/<id>/adopt {export_ts?, by?, round?, note?}` (UI *Adopt from TIA*, MCP
+`propose_adopt`) on a `network` / `new_network` edit in Signed … Tested NOK whose network in the export (newest or given)
+differs from its "after" (a change made by hand in TIA): a **new network Proposal** with before = the edit's "after",
+after = the network in TIA (`adopt_tia` keeps it), linked `adopt_of` / `adopts`. 409 when the export has the "after"
+(nothing to adopt), when the network is not readable, or while an adoption of the edit is below Signed. The person may
+change it and approves it. The transitions (PLCRuleSet §2 — no step is skipped, each is recorded):
+
+| Adopt edit | Step | Who | Recorded |
+|---|---|---|---|
+| unchanged ("after" = `adopt_tia`) | Proposal → Approved | a person | history |
+| | Upload | — | refused 409 "NOTHING WAS WRITTEN … adopted from TIA unchanged"; the edit page shows *Check in TIA* instead |
+| | Approved → Signed | the export check (Check / Check export) with a **match** on an export taken **after the approval** | history `reason: "already in TIA (adopted): the fresh export <ts> … no Upload needed"` |
+| | Signed → Checked | the same check (the match) | check record + history |
+| | Checked → Uploaded → Tested | a person (version) | as any edit |
+| changed by the person | Approved → Upload → Signed → Check → Checked → … | as any edit | the Upload's pre-check compares TIA with `adopt_tia` (not with "before") |
+
+An older export, or a mismatch, records the check and leaves the edit Approved.
 
 **Network texts** (P13): one edit for the titles / comments of many networks; the edit page and the group page show a
 table *network · title before → after · comment before → after* (a `network` edit with `title_after` / `comment_after`
@@ -963,6 +1007,8 @@ error of the editor = `isError: true` with its message):
 | `list_groups` | `project?`, `card?`, `state?` | `GET /api/groups` |
 | `get_group` | `id` | the group (members, state, F note) + `procedure` (markdown of all members) + `url` |
 | `run_check` | `id` (`export_ts?`) or `group` | export check (`/api/edits/<id>/check-export`) → `{match, export_ts, nw_export, note, diffs, state}`; a group (`/api/groups/<id>/check-export`, newest export of each block) → `{match, results}` |
+| `propose_revert` | `id`, `note?`, `round?`, `by?` | P8 a: `POST /api/edits/<id>/revert` → `{edits: [{id, state, kind, revert_of, group, url}]}` — new Proposal(s) writing back the "before" of an Uploaded / Tested / Tested NOK edit (a group member: the whole group). Approving stays a person's step |
+| `propose_adopt` | `id`, `export_ts?`, `note?`, `round?`, `by?` | P8 b: `POST /api/edits/<id>/adopt` → `{id, state, adopt_of, url}` — a new network Proposal with the network as it is in TIA |
 | `set_state` | `id` or `group`, `state`, `by?` (default: the client name), `reason?` (Disapproved; Checked by hand; Signed), `version?` (Uploaded, e.g. `V1.4.2`) | `POST /api/edits/<id>/state` or `/api/groups/<id>/state` → `{id, state, version?}`; the transition rules of the editor apply. The AI sets it only on a person's instruction, Uploaded / Tested only on an explicit one. **Never Approved** (M1: a person approves in the editor; the REST API keeps it for the UI); **Signed only with a reason** — after the approved change was written into TIA another way than the editor's Upload (the Writer); the reason goes into the history |
 | `get_procedure` | `id` | the TIA steps as markdown text |
 | `tia_status` | `refresh?` | `GET /api/tia/status` (`refresh: true` = `POST /api/tia/status`, checks TIA Portal again) |
