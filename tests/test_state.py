@@ -63,11 +63,11 @@ class TestStateMachine(unittest.TestCase):
         with self.assertRaises(state.StateError) as e:
             state.change_state(u, 'Checked', 'user', '   ')
         self.assertIn('reason', str(e.exception))
-        state.change_state(u, 'Checked', 'Honza', ' line break checked on the panel ')
+        state.change_state(u, 'Checked', 'operator', ' line break checked on the panel ')
         self.assertEqual(u['state'], 'Checked')
         self.assertEqual(u['history'][-1]['reason'], 'checked by hand: line break checked on the panel')
         self.assertEqual((u['checks'][-1]['match'], u['checks'][-1]['note'], u['checks'][-1]['by']),
-                         (True, 'by hand: line break checked on the panel', 'Honza'))
+                         (True, 'by hand: line break checked on the panel', 'operator'))
         state.change_state(u, 'Signed', 'user', 'back')                # a step back with a reason records no check
         self.assertEqual(len(u['checks']), 2)
 
@@ -89,8 +89,8 @@ class TestStateMachine(unittest.TestCase):
         self.assertEqual(e.exception.code, 400)
         self.assertIn('needs the project version', str(e.exception))
         self.assertEqual((u['state'], u['history']), ('Checked', []))                 # nothing changed
-        state.change_state(u, 'Uploaded', 'Honza', version='V1.2.3')
-        self.assertEqual((u['uploaded']['version'], u['uploaded']['by'], u['history'][-1]['version']), ('V1.2.3', 'Honza', 'V1.2.3'))
+        state.change_state(u, 'Uploaded', 'operator', version='V1.2.3')
+        self.assertEqual((u['uploaded']['version'], u['uploaded']['by'], u['history'][-1]['version']), ('V1.2.3', 'operator', 'V1.2.3'))
         state.change_state(u, 'Tested', 'AI', version='V9.9.9')                  # the version of the Uploaded wins
         self.assertEqual((u['tested']['version'], u['tested']['time']), ('V1.2.3', u['history'][-1]['time']))
         state.change_state(u, 'Uploaded', 'user')                                # back: Tested no longer holds
@@ -276,7 +276,7 @@ class TestApiEdits(unittest.TestCase):
         self.assertEqual(s, 400)
         self.assertIn('needs the project version', e['error'])
         self.assertEqual(self.req('POST', '/api/edits/U001/state', {'state': 'Uploaded', 'version': 'V1.2'})[0], 400)
-        s, u = self.req('POST', '/api/edits/U001/state', {'state': 'Uploaded', 'version': '1.2.3', 'by': 'Honza'})
+        s, u = self.req('POST', '/api/edits/U001/state', {'state': 'Uploaded', 'version': '1.2.3', 'by': 'operator'})
         self.assertEqual((s, u['uploaded']['version']), (200, 'V1.2.3'))
         to_checked('U002')
         _, d = self.req('GET', '/api/edits/U002')

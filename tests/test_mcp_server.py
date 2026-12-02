@@ -98,10 +98,10 @@ class TestMcpServer(unittest.TestCase):
         self.assertIn('one step', r['content'][0]['text'])                                                    # one step only
         self.assertTrue(k.call_raw('set_state', {'id': uid, 'group': 'G001', 'state': 'Approved'}).get('isError'))
         # M1: Approved is a person's step (UI / REST), never the AI's; Signed through the tool only with a reason
-        r = k.call_raw('set_state', {'id': uid, 'state': 'Approved', 'by': 'Honza'})
+        r = k.call_raw('set_state', {'id': uid, 'state': 'Approved', 'by': 'operator'})
         self.assertIn('never set by the AI', r['content'][0]['text'])
-        server.api_edit_state(self.data, uid, {'state': 'Approved', 'by': 'Honza'})          # the person in the editor
-        r = k.call_raw('set_state', {'id': uid, 'state': 'Signed', 'by': 'Honza'})
+        server.api_edit_state(self.data, uid, {'state': 'Approved', 'by': 'operator'})          # the person in the editor
+        r = k.call_raw('set_state', {'id': uid, 'state': 'Signed', 'by': 'operator'})
         self.assertIn('pass reason', r['content'][0]['text'])
         self.assertEqual(self.call(k, 'set_state', id=uid, state='Signed', reason='written by the Writer: ImportXmlBlock')['state'],
                          'Signed')

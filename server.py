@@ -1729,7 +1729,7 @@ def _upload_guard(s, check=None):
     about the marked blocks now, added to the refusal; the mark is never cleared here."""
     if s.get('unsafe_to_save'):
         raise state.StateError('Upload refused, nothing was written: an earlier Upload left the TIA project unsafe to save '
-                               '(%s). Honza fixes it in TIA first (%s, or close TIA without saving), then confirms with "TIA '
+                               '(%s). the operator fixes it in TIA first (%s, or close TIA without saving), then confirms with "TIA '
                                'is fixed" in the TIA settings of a change (POST /api/state/tia/fixed) — that allows Uploads '
                                'again%s' % (s['unsafe_to_save'], REBUILD_HINT, check() if check else ''))
 
@@ -3171,7 +3171,7 @@ def api_group_create(data, body):
         gid = 'G%03d' % (n + 1)
         s = found[0][1]
         by_id = {u['id']: u for u in s['edits']}
-        name = str(body.get('name') or '')[:120]
+        name = _limited(body, 'name')
         task = _task_of(body)
         extra = dict(_card_of(body), **({'task': task} if task else {}), **({'name': name} if name else {}))
         for i, x in enumerate(ids, 1):
@@ -3182,7 +3182,7 @@ def api_group_create(data, body):
 
 def _card_of(body):
     """{card?, card_title?} -> the non-empty fields only. A card is a Deck card id or link (`#123`, URL); data only."""
-    return {k: str(body[k]).strip()[:200] for k in ('card', 'card_title') if str(body.get(k) or '').strip()}
+    return {k: _limited(body, k) for k in ('card', 'card_title') if str(body.get(k) or '').strip()}
 
 
 def api_groups(data, project=None, card=None, edit_state=None):
@@ -3206,7 +3206,7 @@ def api_group_update(data, gid, body):
         project, s, members = _group_members(data, gid)
         for k in ('name', 'card', 'card_title'):
             if k in body:
-                v = str(body[k] or '').strip()[:120 if k == 'name' else 200]
+                v = _limited(body, k)
                 for u in members:
                     if v or k != 'name':             # an emptied card stays '' (a missing one would be derived from the name)
                         u['group'][k] = v
@@ -3216,10 +3216,21 @@ def api_group_update(data, gid, body):
     return api_group(data, gid)
 
 
+GROUP_LIMITS = {'task': 200, 'goal': 1000, 'name': 200, 'card': 200, 'card_title': 200}
+
+
+def _limited(body, k):
+    """D27: a group / task text, stripped; too long = 400 (it was cut silently before: nothing needs the limit but sanity)."""
+    v = str(body.get(k) or '').strip()
+    if len(v) > GROUP_LIMITS[k]:
+        raise state.StateError('%s: at most %d characters (this one has %d) — shorten it, nothing is cut' % (k, GROUP_LIMITS[k], len(v)), 400)
+    return v
+
+
 def _task_of(body):
     """{task: 'TASK021', goal?: '...'} -> {'id', 'goal'} (a collapsible parent of groups in the edit tree) or None."""
-    t = str(body.get('task') or '').strip()[:40]
-    return {'id': t, 'goal': str(body.get('goal') or '').strip()[:300]} if t else None
+    t = _limited(body, 'task')
+    return {'id': t, 'goal': _limited(body, 'goal')} if t else None
 
 
 def api_group_task(data, gid, body):

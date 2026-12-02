@@ -157,6 +157,13 @@ class TestGroups(unittest.TestCase):
         b = self.edit(nw=6, title_after='y')
         s, g = self.req('POST', '/api/groups', {'edit_ids': [a, b], 'task': 'TASK021', 'goal': 'jam'})
         self.assertEqual(g['task'], {'id': 'TASK021', 'goal': 'jam'})
+        long = 'Conveyor jam detection with a restart delay'                  # D27: 43 characters stay whole
+        s, g = self.req('POST', '/api/groups/G001/task', {'task': long})
+        self.assertEqual((s, g['task']['id']), (200, long))
+        s, r = self.req('POST', '/api/groups/G001/task', {'task': 'x' * 201})
+        self.assertEqual(s, 400)
+        self.assertIn('at most 200 characters', r['error'])
+        self.assertEqual(self.req('POST', '/api/groups/G001', {'name': 'n' * 201})[0], 400)
         s, g = self.req('POST', '/api/groups/G001/task', {'task': ''})
         self.assertIsNone(g['task'])
         e = mcp_server.Editor(self.url)

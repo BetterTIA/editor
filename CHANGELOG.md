@@ -13,6 +13,9 @@
   before → after · comment before → after" on the edit and the group page; written in one SimaticML import, all checked.
 - D28: a network edit with a `PID_…` instruction or a math box on a closing parallel branch is warned at the proposal and
   refused by the Upload before any write. D21: a deleted parallel branch is named in a warning on the edit page.
+- D27: a group's task, name and card are no longer cut silently (the task was cut at 40 characters, nothing needed it):
+  up to 200 characters (goal 1000), a longer value is refused with 400.
+- M2: user-facing messages and tests say "the operator" instead of a person's name.
 
 ### Export check and the SimaticML generator (round 16)
 - The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does

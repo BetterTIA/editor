@@ -287,7 +287,7 @@ has in the exported block).
 **Groups** — several edits that make one change (e.g. two statics + a new network that uses them + a renamed network):
 | Method | Path | Body → answer |
 |---|---|---|
-| POST | `/api/groups` | `{edit_ids: [...] in order, name?, card?, card_title?, task?, goal?}` → 201 the group; at least two edits of one project, none in another group (409) |
+| POST | `/api/groups` | `{edit_ids: [...] in order, name?, card?, card_title?, task?, goal?}` → 201 the group; at least two edits of one project, none in another group (409); `task`, `name`, `card`, `card_title` at most 200 characters, `goal` 1000 — longer = 400, nothing is cut (D27) |
 | GET | `/api/groups` | `?project=&card=&state=` → `{groups: [...]}` (the group shape below); `card` is an exact match. A group whose name starts with `#<card> ` and has no `card` field gets `card` / `card_title` derived from the name when the state is loaded |
 | POST | `/api/groups/<id>` | `{name?, card?, card_title?}` — only the given fields change; an empty `card` / `card_title` is cleared (not derived again) |
 | POST | `/api/cleanup` | `{project?, states?, group?, card?, older_than_days?, all?, dry_run?, force?, by?}` — deletes many edits (editor state only, TIA is not touched). A filter or `all: true` is required (400); `older_than_days` = reached the current state at least that many days ago (the last history entry). `dry_run` (default **true**) → `{dry_run, count, needs_force: [ids written to TIA], edits: [{id, project, state, where, group}]}`; `dry_run: false` first copies `state.json` to `<data>/backups/state-<project>-<time>.json` (`backups` in the reply), written states (Signed and later) need `force: true` (else 409); tombstones and the changelog as for a single delete |
