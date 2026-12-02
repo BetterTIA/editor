@@ -21,6 +21,10 @@ Upload safety (round 9): SaveProject (--fail-save fails it); --fail-import fails
 documents; --crash-compile: CompileBlock of an edited block "takes TIA down" (GetPortals then lists no instance, every other
 call fails); --fail-compile-always: CompileBlock of any imported block fails until CompileSoftware ran (--fail-compile-software
 fails that too).
+Round 15: ExportXmlBlock refuses an inconsistent block (--inconsistent until a CompileBlock ran, --broken NAME always — its
+CompileBlock fails, too); ExportBlocksAsDocuments answers items [{name, path, contentHash}] and ImportFromDocuments checks
+expectedContentHash ('state_changed'); CompileBlock of a block group compiles every block of it (refused when one is
+fail-safe; --group-fixes: it repairs --fail-compile-always) and answers meta.stillInconsistent; GetBlockInfo has isConsistent.
 Writer, TIA side: GetPortals (default one instance with Demo_Line open, --no-portal = TIA is not running,
 --multi-instances = two), Connect, GetProject, GetDevices, GetProjectTree, GetSoftwareTree, GetState, OpenTiaProject,
 CloseProject. Every tool call is appended to <state>\\calls.jsonl (tests check that Connect was not called).
@@ -123,9 +127,48 @@ def imported(a, block):
     return any(glob.glob(os.path.join(a.state, '**', block + ext), recursive=True) for ext in ('.xml', '.s7dcl'))
 
 
+def inconsistent(a, block):
+    """--inconsistent: every block until a CompileBlock ran; --dependent: every block after the import of another one until
+    a CompileBlock ran (it uses the imported one, P2); --broken NAME: that block always (CompileBlock fails)."""
+    other = a.dependent and any(os.path.splitext(f)[0] != block for _, _, fs in os.walk(a.state) for f in fs
+                                if f.endswith(('.xml', '.s7dcl')))
+    return block == a.broken or (a.inconsistent or other) and not os.path.exists(os.path.join(a.state, 'compiled.txt'))
+
+
+def docs_hash(a, block):
+    """'documents:sha256:…' over the current .s7dcl + .s7res of the block (as the Writer answers, round 15 M5)."""
+    d = find(a, block)[0]
+    h = hashlib.sha256()
+    for ext in ('.s7dcl', '.s7res'):
+        if os.path.exists(os.path.join(d, block + ext)):
+            with open(os.path.join(d, block + ext), 'rb') as f:
+                h.update(f.read())
+    return 'documents:sha256:' + h.hexdigest()
+
+
+def group_blocks(a, path):
+    """Blocks of the block group path (a folder of --sample / --xml-sample / --state, subfolders included); None = a block."""
+    names = set()
+    for src in (a.sample, a.xml_sample, a.state):
+        d = os.path.join(src, *path.strip('/').split('/'))
+        if path.strip('/') and os.path.isdir(d):
+            names |= {os.path.splitext(f)[0] for dp, _, fs in os.walk(d) for f in fs if f.endswith(('.s7dcl', '.xml'))}
+    return sorted(names) or None
+
+
+def fail_safe(a, block):
+    try:
+        with open(os.path.join(find(a, block)[0], block + '.s7dcl'), encoding='utf-8-sig') as f:
+            return 'S7_Safety := "TRUE"' in f.read()
+    except (ValueError, OSError):
+        return False
+
+
 def xml_writer(a, nm, arg):
     if nm == 'ExportXmlBlock':
         block = arg['blockPath'].strip('/').split('/')[-1]
+        if inconsistent(a, block):                    # the real Writer refuses a single export of an inconsistent block
+            raise ValueError('Block is inconsistent; TIA Portal does not export inconsistent blocks.')
         src = xml_file(a, block)
         os.makedirs(arg['exportPath'], exist_ok=True)
         shutil.copyfile(src, os.path.join(arg['exportPath'], block + '.xml'))
@@ -137,8 +180,8 @@ def xml_writer(a, nm, arg):
             cur = xml_file(a, block)
         except ValueError:
             cur = None
-        if arg.get('expectedContentHash') and cur and xml_hash(cur) != arg['expectedContentHash']:
-            raise ValueError('state_changed: the block %s changed since its export' % block)
+        if arg.get('expectedContentHash') and cur and (xml_hash(cur) != arg['expectedContentHash'] or inconsistent(a, block)):
+            raise ValueError('state_changed: the block %s changed since its export (or is inconsistent now)' % block)
         sample = glob.glob(os.path.join(a.xml_sample, '**', block + '.xml'), recursive=True)
         if a.fail_xml_import and not (sample and xml_hash(sample[0]) == xml_hash(arg['importPath'])):
             raise ValueError("Failed importing '%s' (fake) errorDetail: %s"      # the Writer's (round 5) format
@@ -158,7 +201,8 @@ def xml_writer(a, nm, arg):
                  for k, v in re.findall(r'<(Number|SecondaryType|CyclicTime|PhaseOffset)>([^<]*)<', re.sub(r'<Interface>.*</Interface>', '', head, flags=re.S))]
         if a.ob_renumbered and xml_edited(a, block):
             attrs = [dict(x, value=str(int(x['value']) + 100)) if x['name'] == 'Number' else x for x in attrs]
-        return json.dumps({'name': block, 'typeName': 'OB' if 'SW.Blocks.OB' in t else 'FB', 'attributes': attrs})
+        return json.dumps({'name': block, 'typeName': 'OB' if 'SW.Blocks.OB' in t else 'FB', 'attributes': attrs,
+                           'isConsistent': not inconsistent(a, block)})
     return None
 
 
@@ -215,16 +259,19 @@ def writer(a, nm, arg):
         return json.dumps({'path': (group + '/' if group else '') + arg['name']})
     if nm == 'ExportBlocksAsDocuments':
         block = arg['regexName'].strip('^$')
-        if a.inconsistent and not os.path.exists(os.path.join(a.state, 'compiled.txt')):   # TIA exports no inconsistent block
+        if inconsistent(a, block):                    # TIA exports no inconsistent block
             return json.dumps({'items': [], 'message': 'Document export completed: 0 blocks exported', 'meta': {'exportedBlocks': 0}})
         copy_tree(find(a, block)[0], arg['exportPath'], block)
-        return 'Exported 1 block(s) to %s' % arg['exportPath']
+        return json.dumps({'items': [{'name': block, 'path': '%s/%s' % (find(a, block)[1], block), 'contentHash': docs_hash(a, block)}],
+                           'message': 'Document export completed: 1 blocks exported to %s (fake)' % arg['exportPath']})
     if nm == 'PreviewImport':
         blocks = [os.path.basename(x)[:-6] for x in glob.glob(os.path.join(arg['importPath'], '*.s7dcl'))]
         return json.dumps({'groupPath': arg['groupPath'], 'overwrite': blocks})
     if nm == 'ImportFromDocuments':
         block = arg['fileNameWithoutExtension']
         sample = glob.glob(os.path.join(a.sample, '**', block + '.s7dcl'), recursive=True)
+        if arg.get('expectedContentHash') and docs_hash(a, block) != arg['expectedContentHash']:
+            raise ValueError("state_changed: '%s' changed since its export. Nothing was written." % block)
         if a.fail_import and not (sample and xml_hash(sample[0]) == xml_hash(os.path.join(arg['importPath'], block + '.s7dcl'))):
             raise ValueError("Failed importing '%s' from documents" % block)    # the real Writer says no more than this
         target = os.path.join(a.state, *[x for x in arg['groupPath'].split('/') if x])
@@ -246,17 +293,24 @@ def writer(a, nm, arg):
         return json.dumps({'compiled': arg['softwarePath'], 'state': 'Success', 'errors': 0, 'warnings': 0})
     if nm in ('ExportXmlBlock', 'ImportXmlBlock', 'GetBlockInfo'):
         return xml_writer(a, nm, arg)
-    if nm == 'CompileBlock':                          # the real answer: {state, errorCount, warningCount, messages: [...]}
-        block = arg['path'].split('/')[-1]
-        if a.crash_compile and edited(a, block):     # D4: TIA Portal V21 went down in CompileBlock
-            open(os.path.join(a.state, 'crashed.txt'), 'w').close()
-            raise ValueError('Unexpected exception - no exception message available (fake)')
-        if a.fail_compile and edited(a, block) or a.fail_compile_always and imported(a, block) \
-                and not os.path.exists(os.path.join(a.state, 'software.txt')):
-            raise ValueError("Compiling '%s' failed with 1 error(s). %s: Invalid operand (fake)" % (arg['path'], block))
+    if nm == 'CompileBlock':                          # the real answer: {state, errorCount, warningCount, messages: [...], meta}
+        group = group_blocks(a, arg['path'])         # a block group: every block of it (the Writer refuses one with an F-block)
+        if group and any(fail_safe(a, b) for b in group):
+            raise ValueError("'%s' contains fail-safe blocks - compiling the safety program stays with the operator (fake)" % arg['path'])
+        if arg.get('allowFailsafe'):
+            raise ValueError('CompileBlock has no allowFailsafe (fake)')
+        for block in group or [arg['path'].split('/')[-1]]:
+            if a.crash_compile and edited(a, block):     # D4: TIA Portal V21 went down in CompileBlock
+                open(os.path.join(a.state, 'crashed.txt'), 'w').close()
+                raise ValueError('Unexpected exception - no exception message available (fake)')
+            fixed = os.path.exists(os.path.join(a.state, 'software.txt')) or group and a.group_fixes
+            if a.fail_compile and edited(a, block) or a.fail_compile_always and imported(a, block) and not fixed \
+                    or block == a.broken:
+                raise ValueError("Compiling '%s' failed with 1 error(s). %s: Invalid operand (fake)" % (arg['path'], block))
         open(os.path.join(a.state, 'compiled.txt'), 'a').write(arg['path'] + '\n')
         return json.dumps({'state': 'Success', 'errorCount': 0, 'warningCount': 0, 'messages': [
-            {'path': '%s (FC)' % arg['path'].split('/')[-1], 'state': 'Success', 'description': 'Block was successfully compiled.'}]})
+            {'path': '%s (FC)' % arg['path'].split('/')[-1], 'state': 'Success', 'description': 'Block was successfully compiled.'}],
+            'meta': {'stillInconsistent': 0, 'otherInconsistent': 0}})
     if nm == 'CompileSoftware':                       # --fail-compile-always: a compile of the whole software repairs it
         if a.fail_compile_software:
             raise ValueError("Compiling '%s' failed with 1 error(s). FB_Other: Invalid operand (fake)" % arg['softwarePath'])
@@ -568,6 +622,11 @@ def main():
     ap.add_argument('--fail-compile-always', action='store_true',
                     help='Writer: CompileBlock of any imported block fails (also the original) until CompileSoftware')
     ap.add_argument('--fail-compile-software', action='store_true', help='Writer: CompileSoftware fails')
+    ap.add_argument('--group-fixes', action='store_true',
+                    help='Writer: with --fail-compile-always, CompileBlock of the block group compiles it (D23 / P1)')
+    ap.add_argument('--dependent', action='store_true',
+                    help='Writer: after an import every other block is inconsistent until a CompileBlock (P2)')
+    ap.add_argument('--broken', help='Writer: this block is inconsistent (no export) and does not compile (P15)')
     a = ap.parse_args()
     os.makedirs(a.state, exist_ok=True)
     fn = writer if a.role == 'writer' else reader

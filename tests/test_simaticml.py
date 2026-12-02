@@ -665,6 +665,23 @@ class TestXmlUpload(unittest.TestCase):
         self.assertIn('FB_Station restored', r['results'][0]['message'])
         self.assertEqual(self.written(), read('tia', 'Station', 'FB_Station.xml'))
 
+    def test_no_compile_exports_every_block_before_the_first_import(self):
+        """P2 (27. 11.): Upload without compile over two blocks, the second one inconsistent once the first is imported
+        (TIA exports no inconsistent block): both are exported before the first import; the second import goes without
+        the content hash (the Writer's check would refuse the block that is inconsistent now)."""
+        self.stop()
+        self.start('--dependent')
+        ids = [self.edit(nw=2, after=RUN_LAMP_AFTER), self.edit(block='OB_Cyclic', nw=1, after=COUNTER_AFTER)]
+        self.req('POST', '/api/groups', {'edit_ids': ids})
+        self.req('POST', '/api/groups/G001/state', {'state': 'Approved'})
+        s, r = self.req('POST', '/api/groups/G001/upload', {'compile': False})
+        self.assertTrue(r['ok'], r)
+        tools = [c['tool'] for c in self.calls() if c['tool'] in ('ExportXmlBlock', 'ImportXmlBlock', 'SaveProject', 'CompileBlock')]
+        self.assertEqual(tools, ['ExportXmlBlock', 'ExportXmlBlock', 'SaveProject', 'ImportXmlBlock', 'ImportXmlBlock'])
+        imports = self.calls('ImportXmlBlock')
+        self.assertIn('expectedContentHash', imports[0]['arguments'])
+        self.assertNotIn('expectedContentHash', imports[1]['arguments'])
+
     def test_import_error_detail(self):
         self.stop()
         self.start('--fail-xml-import')

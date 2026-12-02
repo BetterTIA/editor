@@ -118,7 +118,8 @@ class TestUploadSafety(unittest.TestCase):
         self.req('POST', '/api/groups', {'edit_ids': [net, scr]})
         self.req('POST', '/api/groups/G001/state', {'state': 'Approved'})
         s, r = self.req('POST', '/api/groups/G001/upload', {})
-        self.assertEqual((s, r['ok'], [x['edit'] for x in r['results']]), (200, False, [net]))
+        self.assertEqual((s, r['ok'], [x['edit'] for x in r['results']]), (200, False, [net, scr]))
+        self.assertTrue(r['results'][1]['message'].startswith('NOTHING WAS WRITTEN for this member'))       # D22
         self.assertNotIn('SetHmiItemAttribute', self.calls())
         self.assertIn('FB_Conveyor restored from the export before the write', r['results'][0]['message'])
         u = self.req('GET', '/api/edits/' + net)[1]['edit']
@@ -145,7 +146,7 @@ class TestUploadSafety(unittest.TestCase):
         self.start('--fail-save')
         s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
         self.assertEqual((r['ok'], r['edit']['state']), (False, 'Approved'))
-        self.assertIn('nothing was written', r['message'])
+        self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. '), r['message'])                      # D22
         self.assertNotIn('ImportFromDocuments', self.calls())
 
     def test_tia_crash_in_compile(self):
@@ -180,8 +181,9 @@ class TestUploadSafety(unittest.TestCase):
         self.start('--fail-compile-always', f_blocks=False)
         s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
         self.assertTrue(r['ok'], r)
-        self.assertEqual(self.steps(r)[-3:], ['ImportFromDocuments', 'CompileBlock', 'CompileSoftware'])
-        self.assertFalse(r['write']['steps'][-2]['ok'])
+        self.assertEqual(self.steps(r)[-4:], ['ImportFromDocuments', 'CompileBlock', 'CompileBlock (group Conveyor)',
+                                              'CompileSoftware'])
+        self.assertEqual([x['ok'] for x in r['write']['steps'][-3:]], [False, False, True])
         with open(os.path.join(self.tia, 'software.txt'), encoding='utf-8') as f:
             self.assertEqual(json.loads(f.readline()), {'softwarePath': 'PLC_1'})
 
@@ -204,7 +206,7 @@ class TestUploadSafety(unittest.TestCase):
         uid = self.proposal()
         orig, seen = server._upload_guard, []
 
-        def first_passes(s):                                               # the caller's check ran before the mark
+        def first_passes(s, *check):                                               # the caller's check ran before the mark
             seen.append(1)
             if len(seen) > 1:
                 orig(s)
@@ -230,7 +232,8 @@ class TestUploadSafety(unittest.TestCase):
                         r['message'])
         self.assertIn('this PLC has F-blocks', r['message'])
         self.assertNotIn('CompileSoftware', self.calls())
-        self.assertEqual(self.steps(r)[-2:], ['Restore: ImportFromDocuments', 'Restore: CompileBlock'])
+        self.assertEqual(self.steps(r)[-3:], ['Restore: ImportFromDocuments', 'Restore: CompileBlock',
+                                              'Restore: CompileBlock (group Conveyor)'])
         self.assertIn('inconsistent after a failed Upload', self.req('GET', '/api/edits/' + uid)[1]['tia_unsafe'])
 
     def test_inconsistent_when_compile_software_fails_too(self):
@@ -239,7 +242,177 @@ class TestUploadSafety(unittest.TestCase):
         self.assertFalse(r['ok'])
         self.assertTrue(r['message'].startswith('BLOCK INCONSISTENT: FB_Conveyor'), r['message'])
         self.assertIn('then CompileSoftware', r['message'])
-        self.assertEqual(self.steps(r)[-3:], ['Restore: ImportFromDocuments', 'Restore: CompileBlock', 'Restore: CompileSoftware'])
+        self.assertEqual(self.steps(r)[-4:], ['Restore: ImportFromDocuments', 'Restore: CompileBlock',
+                                              'Restore: CompileBlock (group Conveyor)', 'Restore: CompileSoftware'])
+
+    # ---------- round 15: P15, D22, D23 / P1, P3, M3, M4, M5 ----------
+
+    def branches(self):
+        """FC_Branches NW1 with another operand — a second block for a group (documents)."""
+        _, net = self.req('GET', '/api/network?project=%s&block=FC_Branches&nw=1' % PROJECT)
+        s, r = self.req('POST', '/api/layout', {'project': PROJECT, 'after': {'elements': net['elements'], 'rungs': net['rungs']},
+                                                'ops': [{'type': 'change', 'id': 'p4', 'values': {'operand': '"Sensor_D"'}}]})
+        s, u = self.req('POST', '/api/edits', {'project': PROJECT, 'round': 'K15', 'block': 'FC_Branches', 'nw': 1,
+                                               'after': r['after']})
+        self.assertEqual(s, 201, u)
+        return u['id']
+
+    def group(self, *ids):
+        self.req('POST', '/api/groups', {'edit_ids': list(ids)})
+        self.req('POST', '/api/groups/G001/state', {'state': 'Approved'})
+
+    def test_p15_group_refused_when_a_later_block_is_inconsistent(self):
+        """P15: the second block of the group is inconsistent and does not compile — 409 before the first block is written."""
+        self.start('--broken', 'FC_Branches')
+        a, b = self.proposal(approve=False), self.branches()
+        self.group(a, b)
+        s, e = self.req('POST', '/api/groups/G001/upload', {})
+        self.assertEqual(s, 409, e)
+        self.assertTrue(e['error'].startswith('Upload refused before any write — NOTHING WAS WRITTEN. FC_Branches'), e['error'])
+        self.assertIn('is inconsistent and does not compile', e['error'])
+        tools = self.calls()
+        self.assertNotIn('SaveProject', tools)
+        self.assertFalse([t for t in tools if t.startswith('Import')])
+        self.assertIn('CompileBlock', tools)                          # it was tried before the refusal (harmless, no import)
+        self.assertEqual({self.req('GET', '/api/edits/' + x)[1]['edit']['state'] for x in (a, b)}, {'Approved'})
+        self.assertFalse(server.state.load(self.data, PROJECT).get('unsafe_to_save'))
+        self.assertTrue(server.TIA_LOCK.acquire(blocking=False))     # released
+        server.TIA_LOCK.release()
+
+    def test_p15_absolute_db_access_not_through_documents(self):
+        """P15: a block with %DBx.DBWy in any network does not go through documents (TIA does not read them back)."""
+        sample = os.path.join(self.tia, '..', os.path.basename(self.tia) + '_sample')
+        shutil.copytree(os.path.join(SAMPLES, PROJECT, TS0, 'PLC_1', 'Blocks'), sample)
+        f = os.path.join(sample, 'Conveyor', 'FB_Conveyor.s7dcl')
+        with open(f, encoding='utf-8-sig') as h:
+            text = h.read()
+        with open(f, 'w', encoding='utf-8') as h:
+            h.write(text.replace('Contact( "DB_Machine".Service_Start )', 'Contact( %DB1.DBX0.0 )', 1))
+        self.addCleanup(shutil.rmtree, sample, True)
+        self.start('--sample', sample)
+        uid = self.proposal()
+        s, e = self.req('POST', '/api/edits/%s/upload' % uid)
+        self.assertEqual(s, 409, e)
+        self.assertIn('NOTHING WAS WRITTEN', e['error'])
+        self.assertIn('FB_Conveyor has an absolute DB access (%DB1.DBX0.0)', e['error'])
+        self.assertFalse([t for t in self.calls() if t in ('SaveProject', 'PreviewImport') or t.startswith('Import')])
+        self.req('PUT', '/api/state/tia?project=' + PROJECT, dict(TIA, upload='auto'))      # SimaticML keeps the networks
+        s, r = self.req('POST', '/api/edits/%s/upload' % uid)
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['write']['via'], 'SimaticML')
+
+    def test_p15_inconsistent_block_through_simaticml_is_compiled_first(self):
+        """The real Writer refuses ExportXmlBlock of an inconsistent block (no file): compile it, export again — no
+        fallback to documents (2. 12.: the fallback then failed on an absolute DB access)."""
+        self.start('--inconsistent')
+        self.req('PUT', '/api/state/tia?project=' + PROJECT, dict(TIA, upload='auto'))
+        s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(self.steps(r)[3:6], ['ExportXmlBlock', 'CompileBlock', 'ExportXmlBlock'])
+        self.assertNotIn('ExportBlocksAsDocuments', self.calls())
+        self.assertNotIn('through documents', r['message'])
+
+    def test_d23_group_compile_when_the_block_alone_does_not_compile(self):
+        """D23 / P1: CompileBlock of the block fails, CompileBlock of its group (no F-block in it) makes it consistent;
+        with F-blocks in the PLC no CompileSoftware, never allowFailsafe."""
+        self.start('--fail-compile-always', '--group-fixes')
+        s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(self.steps(r)[-3:], ['ImportFromDocuments', 'CompileBlock', 'CompileBlock (group Conveyor)'])
+        with open(os.path.join(self.tia, 'calls.jsonl'), encoding='utf-8') as f:
+            args = [z['arguments'] for z in map(json.loads, f) if z['tool'] == 'CompileBlock']
+        self.assertEqual([x['path'] for x in args], ['Conveyor/FB_Conveyor', 'Conveyor'])
+        self.assertFalse([x for x in args if 'allowFailsafe' in x])
+        self.assertNotIn('CompileSoftware', self.calls())
+
+    def test_d23_no_group_compile_when_the_group_has_an_f_block(self):
+        self.start('--fail-compile-always', '--group-fixes')
+        shutil.copy(os.path.join(self.root, PROJECT, TS0, 'PLC_1', 'Blocks', 'Safety', 'FB_Safety.s7dcl'),
+                    os.path.join(self.root, PROJECT, TS0, 'PLC_1', 'Blocks', 'Conveyor', 'FB_Safety_Copy.s7dcl'))
+        s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
+        self.assertFalse(r['ok'])
+        self.assertTrue(r['message'].startswith('BLOCK INCONSISTENT: FB_Conveyor'), r['message'])
+        self.assertFalse([x for x in self.steps(r) if '(group' in x])
+        self.assertIn('WRITTEN PARTIALLY: FB_Conveyor (U001)', r['message'])          # D22
+
+    def test_d22_restored_block_says_nothing_remains_written(self):
+        self.start('--fail-import')
+        s, r = self.req('POST', '/api/edits/%s/upload' % self.proposal())
+        self.assertFalse(r['ok'])
+        self.assertTrue(r['message'].startswith('NOTHING REMAINS WRITTEN: FB_Conveyor imported, then restored'), r['message'])
+
+    def test_m5_documents_import_with_the_content_hash(self):
+        """M5: ImportFromDocuments gets the contentHash of ExportBlocksAsDocuments; the restore does not (the block changed)."""
+        self.start('--fail-import')
+        self.req('POST', '/api/edits/%s/upload' % self.proposal())
+        with open(os.path.join(self.tia, 'calls.jsonl'), encoding='utf-8') as f:
+            imports = [z['arguments'] for z in map(json.loads, f) if z['tool'] == 'ImportFromDocuments']
+        self.assertEqual(len(imports), 2)
+        self.assertTrue(imports[0]['expectedContentHash'].startswith('documents:sha256:'))
+        self.assertNotIn('expectedContentHash', imports[1])
+
+    def test_m3_structured_still_inconsistent(self):
+        """M3: CompileBlock's meta.stillInconsistent = 0 wins over the text; the text fallback ignores the other blocks."""
+        warn = 'Compiling done. WARNING: still inconsistent after the compile: FB_Conveyor - compile the whole software.'
+        self.assertTrue(server._compiled(json.dumps({'message': warn, 'meta': {'stillInconsistent': 0}}), 'FB_Conveyor'))
+        with self.assertRaises(server.s7dcl_write.WriteError):
+            server._compiled(json.dumps({'message': warn, 'meta': {'stillInconsistent': 1}}), 'FB_Conveyor')
+        other = ('Compiling done. WARNING: still inconsistent after the compile: FB_A - compile the whole software. Other '
+                 'inconsistent blocks in the PLC (1): FB_Conveyor.')
+        self.assertEqual(server._compiled(other, 'FB_Conveyor'), other)
+        # the real Writer's wording; a group compile: another block still inconsistent, the block named in later fields
+        group = json.dumps({'message': 'Compiling \'G\' finished. WARNING: still inconsistent after the compile: G/FB_A - '
+                                       'something they depend on needs compiling too; compile the whole software.',
+                            'messages': [{'path': 'FB_Conveyor', 'description': 'warning'}],
+                            'meta': {'stillInconsistent': 1}})
+        self.assertEqual(server._compiled(group, 'FB_Conveyor'), group)
+
+    def test_m4_hmi_guard_again_under_the_lock(self):
+        self.start()
+        uid = self.hmi_edit()
+        self.req('POST', '/api/edits/%s/state' % uid, {'state': 'Approved'})
+        orig, seen = server._upload_guard, []
+
+        def first_passes(s, *check):
+            seen.append(1)
+            if len(seen) > 1:
+                orig(s)
+        server._upload_guard = first_passes
+        server._set_unsafe(self.data, PROJECT, 'block(s) X inconsistent after a failed Upload', ['X'])
+        try:
+            s, e = self.req('POST', '/api/edits/%s/upload' % uid)
+        finally:
+            server._upload_guard = orig
+        self.assertEqual((s, len(seen)), (409, 2), e)
+        self.assertEqual(self.calls(), [])
+
+    def test_p3_unsafe_mark_checked_with_evidence_not_cleared(self):
+        """P3: an Upload into a project marked unsafe checks the marked blocks in TIA (read only) and offers the
+        confirmation with that evidence; the mark stays until the operator confirms."""
+        self.start()
+        uid = self.proposal()
+        server._set_unsafe(self.data, PROJECT, 'block(s) FB_Conveyor inconsistent after a failed Upload', ['FB_Conveyor'])
+        s, e = self.req('POST', '/api/edits/%s/upload' % uid)
+        self.assertEqual(s, 409, e)
+        self.assertIn('nothing was written', e['error'])
+        self.assertIn('CHECKED IN TIA NOW: the marked block(s) FB_Conveyor are consistent', e['error'])
+        self.assertEqual(self.calls(), ['GetPortals', 'Connect', 'ResolveObjectPath', 'GetBlockInfo'])
+        d = self.req('GET', '/api/edits/' + uid)[1]
+        self.assertIn('tia_unsafe', d)                                   # not cleared by the editor
+        self.assertEqual(d['tia_unsafe_check']['blocks'], {'FB_Conveyor': True})
+        self.assertEqual(self.req('POST', '/api/state/tia/fixed?project=' + PROJECT, {'by': 'user'})[0], 200)
+        fixed = self.req('GET', '/api/state?project=' + PROJECT)[1]['unsafe_fixed'][-1]
+        self.assertEqual(fixed['check']['blocks'], {'FB_Conveyor': True})
+        self.assertEqual(server._unsafe_blocks({'unsafe_to_save': '2026-12-01T10:00:00: block(s) FB_A, FB B inconsistent '
+                                                                  'after a failed Upload'}), ['FB_A', 'FB B'])
+
+    def test_p3_marked_block_still_inconsistent(self):
+        self.start('--broken', 'FB_Conveyor')
+        uid = self.proposal()
+        server._set_unsafe(self.data, PROJECT, 'block(s) FB_Conveyor inconsistent after a failed Upload', ['FB_Conveyor'])
+        s, e = self.req('POST', '/api/edits/%s/upload' % uid)
+        self.assertEqual(s, 409, e)
+        self.assertIn('CHECKED IN TIA NOW: still INCONSISTENT: FB_Conveyor', e['error'])
 
     # ---------- D12 ----------
 
