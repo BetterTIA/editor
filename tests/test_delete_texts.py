@@ -90,6 +90,7 @@ class TestDeleteAndTexts(unittest.TestCase):
         _, x = self.req('GET', '/api/edits/' + m['id'])
         self.assertEqual([y['name'] for y in x['interface']['after']['Input']], ['Start', 'Stop', 'Direction'])
         self.assertTrue([y for y in x['interface']['before']['Input'] if y['name'] == 'Speed'][0]['removed'])
+        self.assertTrue(any('NOT checked' in w and 'cross_references_for' in w for w in x['warnings']), x['warnings'])
         for bad in ({'names': []}, {'names': ['Nope']}, {'names': ['Start', 'Motor']}, {'names': ['a b']}):
             self.assertEqual(self.propose('delete_member', **bad)[0], 400, bad)
         self.assertEqual(self.propose('delete_network', nw=9)[0], 404)
@@ -100,6 +101,7 @@ class TestDeleteAndTexts(unittest.TestCase):
         self.req('POST', '/api/groups/%s/state' % g['id'], {'state': 'Approved'})
         s, r = self.req('POST', '/api/groups/%s/upload' % g['id'], {})
         self.assertTrue(r.get('ok'), r)
+        self.assertIn('WARNING %s: only FB_Conveyor itself was checked for uses of Speed' % m['id'], str(r))
         x = self.tia_xml()
         self.assertNotIn('Mode and speed comparison', x)
         self.assertNotIn('<Member Name="Speed"', x)

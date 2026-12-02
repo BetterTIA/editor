@@ -16,6 +16,9 @@
 - D27: a group's task, name and card are no longer cut silently (the task was cut at 40 characters, nothing needed it):
   up to 200 characters (goal 1000), a longer value is refused with 400.
 - M2: user-facing messages and tests say "the operator" instead of a person's name.
+- A `delete_member` outside Temp / Constant warns on the edit page and in the Upload answer that callers and users of the instance
+  DB (`"DB_X".member`) are not checked; a title written twice into one block is refused before any write; the documents
+  way's self-check after serializing the proposal compares the rung order too (D24) — review of round 17.
 
 ### Export check and the SimaticML generator (round 16)
 - The export check compares the order of the rungs and branches too: an edit that only moves a rung, which the Upload does

@@ -1088,6 +1088,8 @@ def api_edit_detail(data, uid, width=0, root=None):
             'this edit goes that way (%s), so Upload refuses it: make the change by hand (TIA steps)' % why) if why else (
             'it goes through documents alone, but not in a group with a new network, an OB or a GRAPH block, with the TIA '
             'setting "every Upload through SimaticML" or with an Upload without CompileBlock')))
+    if _outside_note(u):                              # D26 / P12: the blocks outside are not checked
+        res['warnings'].append(_outside_note(u))
     nw_ = _not_writable(u)
     if nw_:                                           # D28: refused by the Upload before any write
         res['warnings'].insert(0, 'Upload cannot write this edit: %s' % nw_)
@@ -1341,9 +1343,9 @@ def _find_network(networks, u):
     return (networks[u['nw'] - 1] if u.get('kind') != 'new_network' and u['nw'] <= len(networks) else None), cand
 
 
-def _matcher(m):
-    """content_match for the language of a model."""
-    return fbd.content_match if fbd.is_fbd(m) else diff.content_match
+def _matcher(m, ordered=False):
+    """content_match for the language of a model; ordered: LAD also by the rung order (D24 — the serialization self-check)."""
+    return fbd.content_match if fbd.is_fbd(m) else lambda a, b: diff.content_match(a, b, ordered=ordered)
 
 
 def _write_text(file, bom, text):
@@ -1489,7 +1491,7 @@ def _insert_in_file(file, bom, text, b, u):
     if len(nets) != len(b['networks']) + 1:
         raise s7dcl_write.WriteError('the block does not have one network more after the insertion')
     back = nets[u['after_nw']]
-    m = _matcher(u['after'])(_without_call_names(u['after']), _without_call_names(back))
+    m = _matcher(u['after'], ordered=True)(_without_call_names(u['after']), _without_call_names(back))
     if not m[0]:
         raise s7dcl_write.WriteError('the serialized proposal does not match the proposal: %s' % '; '.join(m[1]))
     _write_text(file, bom, new_value)
@@ -1540,7 +1542,7 @@ def _replace_in_file(file, u):
                                                                                          u['before'].get('export_ts')))
     new_value = s7dcl_write.replace_network(text, n['nw'], s7dcl_write.network_text(u['after'], s7dcl_write.templates(text)))
     back = s7dcl.parse_block(new_value.replace('\r\n', '\n'))['networks'][n['nw'] - 1]
-    ok, diffs = match(_without_call_names(u['after']), _without_call_names(back))
+    ok, diffs = _matcher(u['after'], ordered=True)(_without_call_names(u['after']), _without_call_names(back))
     if not ok:
         raise s7dcl_write.WriteError('the serialized proposal does not match the proposal: %s' % '; '.join(diffs))
     _with_texts(file, bom, new_value, n['nw'], u)
@@ -1729,7 +1731,7 @@ def _upload_guard(s, check=None):
     about the marked blocks now, added to the refusal; the mark is never cleared here."""
     if s.get('unsafe_to_save'):
         raise state.StateError('Upload refused, nothing was written: an earlier Upload left the TIA project unsafe to save '
-                               '(%s). the operator fixes it in TIA first (%s, or close TIA without saving), then confirms with "TIA '
+                               '(%s). The operator fixes it in TIA first (%s, or close TIA without saving), then confirms with "TIA '
                                'is fixed" in the TIA settings of a change (POST /api/state/tia/fixed) — that allows Uploads '
                                'again%s' % (s['unsafe_to_save'], REBUILD_HINT, check() if check else ''))
 
@@ -1780,6 +1782,17 @@ def _unsafe_check(data, project, s, mcp, timeout, portal):
             '%snot known: %s' % ('; ' if bad else '', ', '.join(unknown))) if unknown else '')
     return (' · CHECKED IN TIA NOW: the marked block(s) %s are consistent. If TIA was fixed (Rebuild all, or closed without '
             'saving), confirm "TIA is fixed" — the editor does not clear the mark by itself' % ', '.join(found))
+
+
+def _outside_note(u):
+    """D26 / P12: a member deletion checks only its own block — the blocks outside (callers, users of the instance DB) are
+    not checked -> the warning, else None."""
+    if u.get('kind') != 'delete_member' or u.get('section') in ('Temp', 'Constant'):
+        return None
+    return ('%s: only %s itself was checked for uses of %s — blocks that call it (Input / Output / InOut) or access its '
+            'instance DB ("DB_X".%s) are NOT checked and may no longer compile: check the cross-references of the member(s) '
+            '(Reader cross_references_for) or compile the software before saving the project' % (
+                u['id'], u['block'], ', '.join(m['name'] for m in u['members']), u['members'][0]['name']))
 
 
 MATH_BOXES = {'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'NEG', 'ABS', 'INC', 'DEC', 'CALCULATE', 'EXPT', 'SQR', 'SQRT'}
@@ -2233,6 +2246,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                     if not compile:
                         message += (' · NOT COMPILED: %s wait for Rebuild all — %s; the Check can export the block only '
                                     'after it' % (', '.join(blocks), REBUILD_HINT))
+                    message += ''.join(' · WARNING ' + x for x in map(_outside_note, order) if x)
                     message += ' — save the project in TIA to keep the change%s' % (
                         ' (it was saved right before the import, without the change)' if saved else '')
                 except Exception as e:

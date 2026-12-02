@@ -280,6 +280,19 @@ class TestEditBlock(unittest.TestCase):
         with self.assertRaises(simaticml.XmlError):                               # NW 2 is not "Other" any more
             simaticml.edit_block(t, [dict(texts, texts=[dict(texts['texts'][1], title='Other')])], find)
 
+    def test_delete_network_keeps_the_rest_byte_identical(self):
+        """Review round 17: a deleted network = its compile unit (and the separator before it) cut out, nothing else changes;
+        a title written twice into one block is refused before any write."""
+        t = read('tia', 'Station', 'FB_Station.xml')
+        cu1, cu2 = list(simaticml.CU.finditer(t))
+        new, _ = simaticml.edit_block(t, [{'id': 'U5', 'kind': 'delete_network', 'nw': 2, 'title': 'Run lamp', 'before': RUN_LAMP}],
+                                      find)
+        self.assertEqual(new, t[:cu1.end()] + t[cu2.end():])
+        texts = {'id': 'U8', 'kind': 'texts', 'texts': [{'nw': 1, 'title': 'Sequence', 'title_after': 'Run lamp', 'comment_before': ''}]}
+        with self.assertRaises(simaticml.XmlError) as e:
+            simaticml.edit_block(t, [texts], find)
+        self.assertIn('"Run lamp" would occur more than once', str(e.exception))
+
     def test_block_without_networks_and_empty_network(self):
         t = read('tia', 'Station', 'OB_Cyclic.xml')
         a, b = t.index('      <SW.Blocks.CompileUnit'), t.rindex('</SW.Blocks.CompileUnit>') + len('</SW.Blocks.CompileUnit>\r\n')

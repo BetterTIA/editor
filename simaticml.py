@@ -969,6 +969,12 @@ def edit_block(text, edits, find_network, call_params=None):
         if used:
             raise XmlError('the block still uses the deleted member(s) %s — change those networks in the same Upload first' %
                            ', '.join('#%s (NW %d, %s)' % (x, nw, gone[x.lower()]) for nw, x in used))
+    written = {r['title_after'] for u in edits for r in (u['texts'] if u.get('kind') == 'texts' else [u]) if r.get('title_after')}
+    titles = [n['title'] for n in networks(text)] if written else []
+    dup = sorted(t for t in written if titles.count(t) > 1)
+    if dup:                                                   # P13 / PLCRuleSet §5: the export check pairs networks by title
+        raise XmlError('the network title(s) %s would occur more than once in the block — titles must stay unique'
+                       % ', '.join('"%s"' % t for t in dup))
     _doc(text)                                                # well-formed
     return text, notes
 

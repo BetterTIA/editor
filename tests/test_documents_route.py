@@ -114,6 +114,24 @@ class TestTextsInRes(unittest.TestCase):
         self.assertEqual((got['title'], got['comment']), ('Motor latch', 'Start, service start or fuse'))
         self.assertTrue(server.diff.content_match(after, got)[0])
 
+    def test_serialization_check_keeps_the_rung_order(self):
+        """Review round 17 (D24): the self-check after serializing the proposal compares with the rung order, so a writer
+        that loses the order refuses before any import instead of a MISMATCH in the later Check."""
+        n = self.nets[1]
+        after = copy.deepcopy({'elements': n['elements'], 'rungs': n['rungs']})
+        after['elements'] += [c('n1', '"Fuse_OK"'), {'id': 'n2', 'type': 'coil', 'operand': '#Ready'}]
+        after['rungs'].append({'from': 'powerrail', 'path': ['n1', 'n2'], 'to': None})
+        orig = s7dcl_write.rung_order
+        s7dcl_write.rung_order = lambda rungs: (lambda o: o[-1:] + o[:-1])(orig(rungs))     # the new rung written first
+        try:
+            with self.assertRaises(s7dcl_write.WriteError) as e:
+                server._replace_in_file(self.file, self.edit(2, after))
+        finally:
+            s7dcl_write.rung_order = orig
+        self.assertIn('serialized proposal does not match', str(e.exception))
+        server._replace_in_file(self.file, self.edit(2, after))               # the order kept: written
+        self.assertTrue(server.diff.content_match(after, s7dcl.load_block(self.file)['networks'][1], ordered=True)[0])
+
     def test_repeated_ids(self):
         self.assertEqual(s7dcl_write.repeated_ids('MultiLingualTexts:\n  - id: MLC_a\n    en-US: x\n  - id: MLC_b\n'
                                                   '    en-US: y\n  - id: MLC_a\n    en-US: z\n'), ['MLC_a'])
