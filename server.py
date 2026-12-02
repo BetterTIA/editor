@@ -762,9 +762,10 @@ def _upload_hmi(data, uid, u, mcp, timeout, portal):
             failed = steps and not steps[-1]['ok'] and steps[-1]['step'] not in ('GetPortals', 'Connect')
             ok, message = False, ('Upload stopped at %s: %s' % (steps[-1]['step'], _reason(e)) if failed else
                                   CONNECTION_ERROR + str(e) if isinstance(e, mcp_client.MCPError) else 'Upload stopped: %s' % e)
-        if not ok:
-            message += (' · %d of %d Writer call(s) were written — the screen is half changed in TIA (not saved): close TIA '
-                        'without saving or finish it by hand' % (len(done), len(calls)) if done else ' · nothing was written')
+        if not ok:                                    # D22: the verdict first, as in the PLC Upload
+            message = ('WRITTEN PARTIALLY: %d of %d Writer call(s) were written — the screen is half changed in TIA (not '
+                       'saved): close TIA without saving or finish it by hand. ' % (len(done), len(calls)) if done
+                       else 'NOTHING WAS WRITTEN. ') + message
         write = {'time': state.now(), 'tool': 'TIAC_Writer', 'steps': steps, 'ok': ok, 'message': message}
         u = _write(data, uid, write, 'Signed' if ok else None, 'TIAC_Writer')
     finally:
@@ -1463,6 +1464,8 @@ def xml_refused(root, u):
 
 NO_COMPILE = 'no CompileBlock: compiling is left to Rebuild all'
 REBUILD_HINT = 'run Rebuild all in TIA (Compile → Software (rebuild all))'
+# W8: a CompileBlock error starts with the SAFETY note (fail-safe users, ~300+ chars), the compiler messages follow it
+COMPILE_CUT = 1500
 
 
 def _upload_guard(s, check=None):
@@ -1598,7 +1601,7 @@ def _compiled(r, block=None):
     elif count == 0:                                  # M3: the structured count says none, no text search
         names = ''
     else:                                             # fallback: the message, without CompileBlock's "Other inconsistent blocks"
-        names = r[i:i + 4000].split(' Other inconsistent blocks in the PLC')[0] if i >= 0 else ''
+        names = re.split(r' - something they depend on| Other inconsistent blocks in the PLC', r[i:i + 4000])[0] if i >= 0 else ''
     # a whole name: FB1 is not FB12 (the list holds paths 'Group/FB1', ' (fail-safe)' appended)
     if names and (block is None or re.search(r'(?<!\w)%s(?!\w)' % re.escape(block), names)):
         raise s7dcl_write.WriteError('%s still inconsistent after the compile: %s' % (block or 'the block is', names[:600]))
@@ -1747,7 +1750,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
         except Exception as e:
             if dead():
                 raise
-            first, errors = e, ['CompileBlock: ' + _reason(e)[:500]]
+            first, errors = e, ['CompileBlock: ' + _reason(e)[:COMPILE_CUT]]
         if grp and not _group_has_f(root, project, grp):
             try:
                 step(label + 'CompileBlock (group %s)' % grp,
@@ -1756,7 +1759,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
             except Exception as e:
                 if dead():
                     raise
-                errors.append('then CompileBlock of the group %s: %s' % (grp, _reason(e)[:500]))
+                errors.append('then CompileBlock of the group %s: %s' % (grp, _reason(e)[:COMPILE_CUT]))
         if not software:
             if len(errors) == 1:
                 raise first
@@ -1765,7 +1768,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
             step(label + 'CompileSoftware', lambda: _compiled(k.call('CompileSoftware', {'softwarePath': sp},
                                                                     max(timeout, OPEN_TIMEOUT)), block))
         except Exception as e:
-            raise s7dcl_write.WriteError(' · '.join(errors + ['then CompileSoftware: ' + _reason(e)[:500]]))
+            raise s7dcl_write.WriteError(' · '.join(errors + ['then CompileSoftware: ' + _reason(e)[:COMPILE_CUT]]))
 
     def exported(k, bpath, name, export, find):
         """export = (step, fn); TIA exports no inconsistent block (ExportXmlBlock refuses it, a documents export skips it):
@@ -1782,7 +1785,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
             consistent(k, sp, bpath)
         except Exception as e:
             raise NotExported('%s is inconsistent and does not compile (%s) — TIA exports no inconsistent block; compile it '
-                              'or its group in TIA, or %s' % (name, _reason(e)[:500], REBUILD_HINT))
+                              'or its group in TIA, or %s' % (name, _reason(e), REBUILD_HINT))
         r = step(*export)
         if not find():
             raise NotExported('the Writer did not export %s — compile the block in TIA' % name)
@@ -1879,7 +1882,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                     if k.p is None or k.p.poll() is not None:
                         raise                         # the Writer died: recorded below as a stopped Upload
                     raise state.StateError('Upload refused before any write — NOTHING WAS WRITTEN. %s cannot be written: %s'
-                                           % (cur, _reason(e)[:2000]))
+                                           % (cur, _reason(e)[:3 * COMPILE_CUT + 500]))
                 try:
                     for block in blocks:
                         p = pre.pop(block)
@@ -1956,7 +1959,7 @@ def api_upload_plc(root, data, members, mcp, timeout, portal, tia, why=None, com
                             restore.append('%s restored from the export before the write%s' % (block, hashless))
                         except Exception as e3:
                             restore.append('%s restored from the export before the write, but it does not compile (%s)%s'
-                                           % (block, _reason(e3)[:300], hashless))
+                                           % (block, _reason(e3)[:COMPILE_CUT], hashless))
                             bad.append(block)
         except state.StateError:                      # P15: refused before any write (409)
             raise

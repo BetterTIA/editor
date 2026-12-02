@@ -79,7 +79,7 @@ class TestHmiUpload(unittest.TestCase):
         self.req('POST', '/api/edits/%s/state' % uid, {'state': 'Approved'})
         s, r = self.req('POST', '/api/edits/%s/upload' % uid, {})
         self.assertFalse(r['ok'], r)
-        self.assertIn('nothing was written', r['message'])
+        self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. '), r['message'])
         self.assertIn('dry run SetHmiItemAttribute IO_Speed Left', r['message'])
         self.assertNotIn(False, [c['arguments'].get('dryRun', True) for c in self.calls(True)])
         u = self.req('GET', '/api/edits/' + uid)[1]['edit']
@@ -113,7 +113,7 @@ class TestHmiUpload(unittest.TestCase):
         self.assertFalse(r['ok'], r)
         self.assertIn('the Writer refused Btn_Other', r['message'])
         self.assertIn('2 of 7 Writer call(s) were written', r['message'])
-        self.assertNotIn('nothing was written', r['message'])
+        self.assertTrue(r['message'].startswith('WRITTEN PARTIALLY: '), r['message'])
         self.assertEqual(self.req('GET', '/api/edits/' + uid)[1]['edit']['state'], 'Approved')
 
     def unknown_tag(self, change):
@@ -123,7 +123,7 @@ class TestHmiUpload(unittest.TestCase):
         s, r = self.req('POST', '/api/edits/%s/upload' % uid, {})
         self.assertFalse(r['ok'], r)
         self.assertIn('no hmi tag named', r['message'].lower())
-        self.assertIn('nothing was written', r['message'])
+        self.assertTrue(r['message'].startswith('NOTHING WAS WRITTEN. '), r['message'])
         self.assertNotIn(False, [c['arguments'].get('dryRun', True) for c in self.calls(True)])
 
     def test_unknown_tag_of_a_changed_binding_refused_at_dry_run(self):

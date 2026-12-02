@@ -360,6 +360,12 @@ class TestUploadSafety(unittest.TestCase):
         other = ('Compiling done. WARNING: still inconsistent after the compile: FB_A - compile the whole software. Other '
                  'inconsistent blocks in the PLC (1): FB_Conveyor.')
         self.assertEqual(server._compiled(other, 'FB_Conveyor'), other)
+        # the real Writer's wording; a group compile: another block still inconsistent, the block named in later fields
+        group = json.dumps({'message': 'Compiling \'G\' finished. WARNING: still inconsistent after the compile: G/FB_A - '
+                                       'something they depend on needs compiling too; compile the whole software.',
+                            'messages': [{'path': 'FB_Conveyor', 'description': 'warning'}],
+                            'meta': {'stillInconsistent': 1}})
+        self.assertEqual(server._compiled(group, 'FB_Conveyor'), group)
 
     def test_m4_hmi_guard_again_under_the_lock(self):
         self.start()

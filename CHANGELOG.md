@@ -22,6 +22,10 @@
 - `ImportFromDocuments` gets the `contentHash` of `ExportBlocksAsDocuments` as `expectedContentHash` (M5); "still
   inconsistent" is read from the Writer's structured count first (M3); the HMI Upload checks the unsafe mark again under
   the Upload lock (M4).
+- Review: a failed HMI Upload starts with `NOTHING WAS WRITTEN` / `WRITTEN PARTIALLY` too (D22); the text fallback of
+  "still inconsistent" stops at the end of the Writer's sentence, so a group compile no longer reports the block from later
+  fields of the answer (M3); compile errors in the Upload message are cut at 1500 characters instead of 300–500, so the
+  compiler messages after the Writer's SAFETY note stay.
 
 - HMI Upload deletes and creates screen items and sets new dynamizations, visibility and fonts (`DeleteHmiScreenItems`, `CreateHmiScreenItems`, `SetHmiItemDynamization`, `SetHmiDynamizationTag`, `SetHmiItemAttribute`); every Writer call runs as a dry run before the first write, and in a group the HMI dry runs run before the PLC part writes anything. Still by hand: a new screen, a changed type, a removed binding, color or font (D5); a dry run that warns of a tag that is no HMI tag refuses too, and a batch call that skipped an item counts as written.
 ### Upload route and the documents way (round 11)
